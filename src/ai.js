@@ -21,12 +21,11 @@ function extractJsonObject(rawText) {
   }
 }
 
-async function generateYutaResponse({ isGroup, history, availableStickers }) {
+async function generateYutaResponse({ isGroup, history }) {
   if (!ai.apiKey) {
     return {
       reaction: null,
       reply: "Eh... perdón, parece que no tengo conexión configurada ahora mismo.",
-      stickerKey: "timido_duda",
     };
   }
 
@@ -41,10 +40,10 @@ async function generateYutaResponse({ isGroup, history, availableStickers }) {
       model: ai.model,
       temperature: 0.75,
       messages: [
-        { role: "system", content: buildSystemPrompt(availableStickers) },
+        { role: "system", content: buildSystemPrompt() },
         {
           role: "user",
-          content: buildUserPayload({ isGroup, history, availableStickers }),
+          content: buildUserPayload({ isGroup, history }),
         },
       ],
     }),
@@ -63,7 +62,6 @@ async function generateYutaResponse({ isGroup, history, availableStickers }) {
     return {
       reaction: null,
       reply: content.trim(),
-      stickerKey: null,
     };
   }
 
@@ -74,13 +72,7 @@ async function generateYutaResponse({ isGroup, history, availableStickers }) {
 
   const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
 
-  const stickerKey =
-    typeof parsed.stickerKey === "string" &&
-    availableStickers.includes(parsed.stickerKey)
-      ? parsed.stickerKey
-      : null;
-
-  return { reaction, reply, stickerKey };
+  return { reaction, reply };
 }
 
 module.exports = {
