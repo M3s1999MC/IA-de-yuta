@@ -16,6 +16,15 @@ function createQrApi({ port = 3000, token = "" }) {
     next();
   }
 
+  app.get("/", (req, res) => {
+    const query = req.query.token ? `?token=${encodeURIComponent(req.query.token)}` : "";
+    res.redirect(`/qr${query}`);
+  });
+
+  app.get("/health", (req, res) => {
+    res.status(200).json({ ok: true, connected: isConnected });
+  });
+
   app.get("/qr", checkToken, (req, res) => {
     res.sendFile(htmlFile);
   });
