@@ -14,11 +14,14 @@ const {
   port,
   qrToken,
   databaseUrl,
+  publicUrl,
+  pingIntervalMs,
 } = require("./config");
 const { saveMessage, getRecentMessages } = require("./db");
 const { useNeonAuthState } = require("./neonStore");
 const { generateYutaResponse } = require("./ai");
 const { createQrApi } = require("./qrApi");
+const { startKeepAlivePinger } = require("./pinger");
 
 const stickersDir = path.resolve("data/stickers");
 let isStarting = false;
@@ -148,6 +151,11 @@ async function startYutaBot() {
     port,
     token: qrToken,
     onRequestPairingCode: requestCodeForPhone,
+  });
+
+  startKeepAlivePinger({
+    baseUrl: publicUrl,
+    intervalMs: pingIntervalMs,
   });
 
   async function connectSocket() {
