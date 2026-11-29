@@ -1,12 +1,10 @@
-const fs = require("fs");
 const P = require("pino");
 const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  jidNormalizedUser,
 } = require("@whiskeysockets/baileys");
-const { authDir, historyLimit, aliases, stickers } = require("./config");
+const { authDir, historyLimit, triggerWord } = require("./config");
 const { saveMessage, getRecentMessages } = require("./db");
 const { generateYutaResponse } = require("./ai");
 
@@ -22,41 +20,9 @@ function extractText(msg) {
   ).trim();
 }
 
-function getQuotedSender(msg) {
-  return (
-    msg.message?.extendedTextMessage?.contextInfo?.participant || null
-  );
-}
-
-function isBotMentioned(msg, botJid) {
-  const mentioned =
-    msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
-  if (!botJid) return false;
-  const normalizedBot = jidNormalizedUser(botJid);
-  return mentioned.some((j) => jidNormalizedUser(j) === normalizedBot);
-}
-
-function isReplyingToBot(msg, botJid) {
-  const quotedParticipant = getQuotedSender(msg);
-  if (!quotedParticipant || !botJid) return false;
-  return jidNormalizedUser(quotedParticipant) === jidNormalizedUser(botJid);
-}
-
-function mentionsAlias(text) {
-  const lower = text.toLowerCase();
-  return aliases.some((alias) => {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`\\b${escaped}\\b`, "i").test(lower);
-  });
-}
-
-function shouldRespondInChat({ isGroup, msg, text, botJid }) {
-  if (!isGroup) return true;
-  return (
-    isBotMentioned(msg, botJid) ||
-    isReplyingToBot(msg, botJid) ||
-    mentionsAlias(text)
-  );
+function saysYuta(text) {
+  const escaped = triggerWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b${escaped}\\b`, "i").test(text);
 }
 
 async function startYutaBot() {
@@ -101,7 +67,7 @@ async function startYutaBot() {
       msg.pushName ||
       (msg.key.participant || chatId).split("@")[0];
 
-    // Siempre guardamos contexto del chat para que Yuta entienda la conversación
+    // Guarda siempre el mensaje para conservar el contexto del chat
     saveMessage({
       chatId,
       senderLabel,
@@ -109,8 +75,8 @@ async function startYutaBot() {
       content: text,
     });
 
-    const botJid = sock.user?.id || sock.user?.lid;
-    if (!shouldRespondInChat({ isGroup, msg, text, botJid })) {
+    // Solo responde si el mensaje dice "Yuta"
+    if (!saysYuta(text)) {
       return;
     }
 
@@ -118,14 +84,9 @@ async function startYutaBot() {
       await sock.sendPresenceUpdate("composing", chatId);
 
       const history = getRecentMessages(chatId, historyLimit);
-      const availableStickers = Object.entries(stickers)
-        .filter(([, filePath]) => fs.existsSync(filePath))
-        .map(([key]) => key);
-
       const aiResult = await generateYutaResponse({
         isGroup,
         history,
-        availableStickers,
       });
 
       await sock.sendPresenceUpdate("paused", chatId);
@@ -152,15 +113,6 @@ async function startYutaBot() {
           { text: aiResult.reply },
           { quoted: msg }
         );
-      }
-
-      if (aiResult.stickerKey && stickers[aiResult.stickerKey]) {
-        const stickerPath = stickers[aiResult.stickerKey];
-        if (fs.existsSync(stickerPath)) {
-          await sock.sendMessage(chatId, {
-            sticker: fs.readFileSync(stickerPath),
-          });
-        }
       }
     } catch (err) {
       console.error("Error procesando mensaje en", chatId, err);
