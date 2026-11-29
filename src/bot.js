@@ -1,8 +1,11 @@
+const fs = require("fs");
+const path = require("path");
 const P = require("pino");
 const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  downloadMediaMessage,
 } = require("@whiskeysockets/baileys");
 const {
   authDir,
@@ -15,7 +18,61 @@ const { saveMessage, getRecentMessages } = require("./db");
 const { generateYutaResponse } = require("./ai");
 const { createQrApi } = require("./qrApi");
 
+const stickersDir = path.resolve("data/stickers");
 let isStarting = false;
+
+function ensureStickersDir() {
+  fs.mkdirSync(stickersDir, { recursive: true });
+}
+
+function getSavedStickers() {
+  ensureStickersDir();
+  return fs
+    .readdirSync(stickersDir)
+    .filter((f) => f.endsWith(".webp"))
+    .map((f) => path.join(stickersDir, f));
+}
+
+function pickRandomSticker() {
+  const files = getSavedStickers();
+  if (files.length === 0) return null;
+  const idx = Math.floor(Math.random() * files.length);
+  return files[idx];
+}
+
+async function saveIncomingSticker(msg, logger) {
+  const stickerMsg = msg.message?.stickerMessage;
+  if (!stickerMsg) return false;
+
+  try {
+    ensureStickersDir();
+    const buffer = await downloadMediaMessage(
+      msg,
+      "buffer",
+      {},
+      {
+        logger,
+        reuploadRequest: async () => msg,
+      }
+    );
+    if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+      return false;
+    }
+
+    const hashHex = stickerMsg.fileSha256
+      ? Buffer.from(stickerMsg.fileSha256).toString("hex").slice(0, 16)
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const filePath = path.join(stickersDir, `${hashHex}.webp`);
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, buffer);
+    }
+    return true;
+  } catch (err) {
+    console.warn("No se pudo guardar sticker del chat:", err?.message || err);
+    return false;
+  }
+}
 
 function cleanPhoneNumber(raw = "") {
   return String(raw).replace(/\D/g, "");
@@ -31,6 +88,7 @@ function formatEightCharCode(code = "") {
 function extractText(msg) {
   const m = msg.message;
   if (!m) return "";
+  if (m.stickerMessage) return "[envió un sticker]";
   return (
     m.conversation ||
     m.extendedTextMessage?.text ||
@@ -162,12 +220,16 @@ async function startYutaBot() {
       const chatId = msg.key.remoteJid;
       if (!chatId || chatId === "status@broadcast") return;
 
-      const text = extractText(msg);
-      if (!text) return;
-
       const isGroup = chatId.endsWith("@g.us");
       const senderLabel =
         msg.pushName || (msg.key.participant || chatId).split("@")[0];
+
+      if (msg.message.stickerMessage) {
+        await saveIncomingSticker(msg, logger);
+      }
+
+      const text = extractText(msg);
+      if (!text) return;
 
       saveMessage({
         chatId,
@@ -184,9 +246,11 @@ async function startYutaBot() {
         await sock.sendPresenceUpdate("composing", chatId);
 
         const history = getRecentMessages(chatId, historyLimit);
+        const availableStickersCount = getSavedStickers().length;
         const aiResult = await generateYutaResponse({
           isGroup,
           history,
+          availableStickersCount,
         });
 
         await sock.sendPresenceUpdate("paused", chatId);
@@ -213,6 +277,15 @@ async function startYutaBot() {
             { text: aiResult.reply },
             { quoted: msg }
           );
+        }
+
+        if (aiResult.sendSticker) {
+          const stickerPath = pickRandomSticker();
+          if (stickerPath) {
+            await sock.sendMessage(chatId, {
+              sticker: fs.readFileSync(stickerPath),
+            });
+          }
         }
       } catch (err) {
         console.error("Error procesando mensaje en", chatId, err);
