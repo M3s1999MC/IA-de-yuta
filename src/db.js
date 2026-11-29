@@ -1,7 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-
-const historyFile = path.resolve("data/chat_history.json");
+const { historyFile } = require("./config");
 
 function loadStore() {
   try {
@@ -33,7 +32,6 @@ function saveMessage({ chatId, senderLabel, isBot = false, content }) {
     created_at: Date.now(),
   });
 
-  // Conserva los últimos 100 mensajes por chat para que el archivo no crezca sin control
   if (store[chatId].length > 100) {
     store[chatId] = store[chatId].slice(-100);
   }
