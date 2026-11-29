@@ -13,8 +13,10 @@ const {
   triggerWord,
   port,
   qrToken,
+  databaseUrl,
 } = require("./config");
 const { saveMessage, getRecentMessages } = require("./db");
+const { useNeonAuthState } = require("./neonStore");
 const { generateYutaResponse } = require("./ai");
 const { createQrApi } = require("./qrApi");
 
@@ -149,7 +151,9 @@ async function startYutaBot() {
   });
 
   async function connectSocket() {
-    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    const { state, saveCreds } = databaseUrl
+      ? await useNeonAuthState("yuta-bot")
+      : await useMultiFileAuthState(authDir);
     const logger = P({ level: "silent" });
 
     const sock = makeWASocket({
@@ -231,7 +235,7 @@ async function startYutaBot() {
       const text = extractText(msg);
       if (!text) return;
 
-      saveMessage({
+      await saveMessage({
         chatId,
         senderLabel,
         isBot: false,
@@ -245,7 +249,7 @@ async function startYutaBot() {
       try {
         await sock.sendPresenceUpdate("composing", chatId);
 
-        const history = getRecentMessages(chatId, historyLimit);
+        const history = await getRecentMessages(chatId, historyLimit);
         const availableStickersCount = getSavedStickers().length;
         const aiResult = await generateYutaResponse({
           isGroup,
@@ -265,7 +269,7 @@ async function startYutaBot() {
         }
 
         if (aiResult.reply) {
-          saveMessage({
+          await saveMessage({
             chatId,
             senderLabel: "Yuta",
             isBot: true,
