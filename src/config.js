@@ -10,14 +10,14 @@ const preferredModels = (
 
 module.exports = {
   authDir: path.resolve("auth_info"),
-  dbPath: path.resolve("data/yuta_memory.sqlite"),
+  historyFile: path.resolve("data/chat_history.json"),
   historyLimit: Number(process.env.HISTORY_LIMIT || 14),
   triggerWord: "yuta",
-  qrPort: Number(process.env.QR_PORT || 3000),
+  port: Number(process.env.PORT || process.env.QR_PORT || 3000),
   qrToken: process.env.QR_TOKEN || "",
   gemini: {
-    apiKey: process.env.GEMINI_API_KEY,
+    apiKey: process.env.GEMINI_API_KEY || "",
     preferredModels,
-    modelCacheMs: Number(process.env.MODEL_CACHE_MS || 1000 * 60 * 60), // 1 hora
+    modelCacheMs: Number(process.env.MODEL_CACHE_MS || 1000 * 60 * 60),
   },
 };
