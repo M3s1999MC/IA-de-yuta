@@ -78,22 +78,24 @@ function parseJsonResponse(rawText) {
         ? parsed.reaction.trim()
         : null;
     const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
-    return { reaction, reply };
+    const sendSticker = Boolean(parsed.sendSticker);
+    return { reaction, reply, sendSticker };
   } catch {
     return {
       reaction: null,
       reply: trimmed,
+      sendSticker: false,
     };
   }
 }
 
-async function callModelWithPrompt(modelName, { isGroup, history }) {
+async function callModelWithPrompt(modelName, { isGroup, history, availableStickersCount }) {
   const response = await ai.models.generateContent({
     model: modelName,
-    contents: buildUserPayload({ isGroup, history }),
+    contents: buildUserPayload({ isGroup, history, availableStickersCount }),
     config: {
       systemInstruction: buildSystemPrompt(),
-      temperature: 0.75,
+      temperature: 0.8,
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -107,10 +109,15 @@ async function callModelWithPrompt(modelName, { isGroup, history }) {
           reply: {
             type: Type.STRING,
             description:
-              "Respuesta natural de Yuta Okkotsu en español para WhatsApp.",
+              "Respuesta natural de Yuta Okkotsu en español para WhatsApp, usando emojis cuando encaje.",
+          },
+          sendSticker: {
+            type: Type.BOOLEAN,
+            description:
+              "True si conviene mandar un sticker guardado del chat en esta respuesta, false si no.",
           },
         },
-        required: ["reaction", "reply"],
+        required: ["reaction", "reply", "sendSticker"],
       },
     },
   });
@@ -118,11 +125,12 @@ async function callModelWithPrompt(modelName, { isGroup, history }) {
   return parseJsonResponse(response.text);
 }
 
-async function generateYutaResponse({ isGroup, history }) {
+async function generateYutaResponse({ isGroup, history, availableStickersCount = 0 }) {
   if (!ai) {
     return {
       reaction: null,
-      reply: "Eh... perdón, parece que falta configurar la API key de Gemini.",
+      reply: "Eh... perdón, parece que falta configurar la API key de Gemini. 😅",
+      sendSticker: false,
     };
   }
 
@@ -131,7 +139,11 @@ async function generateYutaResponse({ isGroup, history }) {
 
   for (const modelName of candidates) {
     try {
-      const result = await callModelWithPrompt(modelName, { isGroup, history });
+      const result = await callModelWithPrompt(modelName, {
+        isGroup,
+        history,
+        availableStickersCount,
+      });
       if (result.reply) {
         if (lastWorkingModel !== modelName) {
           console.log(`Yuta usando modelo de Gemini: ${modelName}`);
@@ -148,7 +160,11 @@ async function generateYutaResponse({ isGroup, history }) {
   candidates = await discoverCompatibleModels(true);
   for (const modelName of candidates) {
     try {
-      const result = await callModelWithPrompt(modelName, { isGroup, history });
+      const result = await callModelWithPrompt(modelName, {
+        isGroup,
+        history,
+        availableStickersCount,
+      });
       if (result.reply) {
         lastWorkingModel = modelName;
         return result;
@@ -162,7 +178,8 @@ async function generateYutaResponse({ isGroup, history }) {
   return {
     reaction: "😔",
     reply:
-      "Eh... perdón, tuve un problema para responderte ahorita. ¿Me lo repites en un momento?",
+      "Eh... perdón, tuve un problema para responderte ahorita. ¿Me lo repites en un momento? 😔",
+    sendSticker: false,
   };
 }
 
