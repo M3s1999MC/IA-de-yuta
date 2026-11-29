@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yuta AI — Vincular WhatsApp</title>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js"></script>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background: #0f1117;
+      color: #f3f4f6;
+      display: flex;
+      min-height: 100vh;
+      align-items: center;
+      justify-content: center;
+      margin: 0;
+      padding: 20px;
+    }
+    .card {
+      background: #181b24;
+      border: 1px solid #2a2f3d;
+      border-radius: 16px;
+      padding: 28px;
+      max-width: 380px;
+      width: 100%;
+      text-align: center;
+    }
+    #qr-box {
+      background: #ffffff;
+      padding: 14px;
+      border-radius: 12px;
+      display: inline-block;
+      margin: 16px 0;
+    }
+    .muted {
+      color: #9ca3af;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Yuta AI Bot</h2>
+    <p id="status" class="muted">Buscando código QR...</p>
+    <div id="qr-box" style="display:none;">
+      <canvas id="qr-canvas"></canvas>
+    </div>
+    <p class="muted">WhatsApp &rarr; Dispositivos vinculados &rarr; Vincular un dispositivo</p>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token") || "";
+    const apiUrl = `/api/qr${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+
+    async function refreshQr() {
+      const statusEl = document.getElementById("status");
+      const boxEl = document.getElementById("qr-box");
+      const canvasEl = document.getElementById("qr-canvas");
+
+      try {
+        const res = await fetch(apiUrl, { cache: "no-store" });
+        if (res.status === 401) {
+          boxEl.style.display = "none";
+          statusEl.textContent = "Falta o es incorrecto el token en la URL (?token=...).";
+          return;
+        }
+
+        const data = await res.json();
+
+        if (data.connected) {
+          boxEl.style.display = "none";
+          statusEl.textContent = "Conectado a WhatsApp. Ya puedes cerrar esta página.";
+          return;
+        }
+
+        if (data.qr) {
+          boxEl.style.display = "inline-block";
+          statusEl.textContent = "Escanea este código QR con WhatsApp:";
+          await QRCode.toCanvas(canvasEl, data.qr, { width: 250 });
+        } else {
+          boxEl.style.display = "none";
+          statusEl.textContent = "Esperando a que el bot genere un nuevo QR...";
+        }
+      } catch (e) {
+        boxEl.style.display = "none";
+        statusEl.textContent = "No se pudo conectar con el servidor del bot.";
+      }
+    }
+
+    refreshQr();
+    setInterval(refreshQr, 3000);
+  </script>
+</body>
+</html>
