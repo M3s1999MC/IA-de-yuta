@@ -15,6 +15,7 @@ module.exports = {
   triggerWord: "yuta",
   port: Number(process.env.PORT || process.env.QR_PORT || 3000),
   qrToken: process.env.QR_TOKEN || "",
+  databaseUrl: process.env.DATABASE_URL || "",
   gemini: {
     apiKey: process.env.GEMINI_API_KEY || "",
     preferredModels,
