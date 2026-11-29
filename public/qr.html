@@ -4,7 +4,6 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Yuta AI — Vincular WhatsApp</title>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js"></script>
   <style>
     body {
       font-family: system-ui, sans-serif;
@@ -22,31 +21,73 @@
       border: 1px solid #2a2f3d;
       border-radius: 16px;
       padding: 28px;
-      max-width: 380px;
+      max-width: 400px;
       width: 100%;
       text-align: center;
     }
-    #qr-box {
-      background: #ffffff;
-      padding: 14px;
+    .code-box {
+      background: #10131a;
+      border: 1px solid #3b82f6;
       border-radius: 12px;
-      display: inline-block;
+      padding: 16px;
       margin: 16px 0;
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 6px;
+      color: #60a5fa;
+    }
+    .pair-form {
+      display: flex;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    input {
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #374151;
+      background: #0f1117;
+      color: #f3f4f6;
+      font-size: 14px;
+    }
+    button {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 0;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #1d4ed8;
     }
     .muted {
       color: #9ca3af;
-      font-size: 14px;
+      font-size: 13px;
     }
   </style>
 </head>
 <body>
   <div class="card">
     <h2>Yuta AI Bot</h2>
-    <p id="status" class="muted">Buscando código QR...</p>
-    <div id="qr-box" style="display:none;">
-      <canvas id="qr-canvas"></canvas>
-    </div>
-    <p class="muted">WhatsApp &rarr; Dispositivos vinculados &rarr; Vincular un dispositivo</p>
+    <p id="status" class="muted">Escribe tu número con código de país para pedir el código de 8 caracteres.</p>
+
+    <div id="code-box" class="code-box" style="display:none;"></div>
+
+    <form id="pair-form" class="pair-form">
+      <input
+        id="phone-input"
+        type="text"
+        placeholder="Ej. 573001234567"
+        required
+      />
+      <button type="submit">Generar código</button>
+    </form>
+
+    <p class="muted" style="margin-top:16px;">
+      WhatsApp &rarr; Dispositivos vinculados &rarr; Vincular con número de teléfono
+    </p>
   </div>
 
   <script>
@@ -54,15 +95,37 @@
     const token = params.get("token") || "";
     const apiUrl = `/api/qr${token ? `?token=${encodeURIComponent(token)}` : ""}`;
 
-    async function refreshQr() {
+    document.getElementById("pair-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const phone = document.getElementById("phone-input").value.trim();
       const statusEl = document.getElementById("status");
-      const boxEl = document.getElementById("qr-box");
-      const canvasEl = document.getElementById("qr-canvas");
+      statusEl.textContent = "Solicitando código de 8 caracteres a WhatsApp...";
+
+      try {
+        const res = await fetch("/api/pair-code", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone, token }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = data.error || "No se pudo generar el código.";
+          return;
+        }
+        await refreshStatus();
+      } catch {
+        statusEl.textContent = "Error al comunicarse con el servidor.";
+      }
+    });
+
+    async function refreshStatus() {
+      const statusEl = document.getElementById("status");
+      const codeBoxEl = document.getElementById("code-box");
 
       try {
         const res = await fetch(apiUrl, { cache: "no-store" });
         if (res.status === 401) {
-          boxEl.style.display = "none";
+          codeBoxEl.style.display = "none";
           statusEl.textContent = "Falta o es incorrecto el token en la URL (?token=...).";
           return;
         }
@@ -70,27 +133,26 @@
         const data = await res.json();
 
         if (data.connected) {
-          boxEl.style.display = "none";
+          codeBoxEl.style.display = "none";
           statusEl.textContent = "Conectado a WhatsApp. Ya puedes cerrar esta página.";
           return;
         }
 
-        if (data.qr) {
-          boxEl.style.display = "inline-block";
-          statusEl.textContent = "Escanea este código QR con WhatsApp:";
-          await QRCode.toCanvas(canvasEl, data.qr, { width: 250 });
+        if (data.pairingCode) {
+          codeBoxEl.style.display = "block";
+          codeBoxEl.textContent = data.pairingCode;
+          statusEl.textContent = `Ingresa este código de 8 caracteres en WhatsApp (${data.phone || "número"}):`;
         } else {
-          boxEl.style.display = "none";
-          statusEl.textContent = "Esperando a que el bot genere un nuevo QR...";
+          codeBoxEl.style.display = "none";
         }
-      } catch (e) {
-        boxEl.style.display = "none";
+      } catch {
+        codeBoxEl.style.display = "none";
         statusEl.textContent = "No se pudo conectar con el servidor del bot.";
       }
     }
 
-    refreshQr();
-    setInterval(refreshQr, 3000);
+    refreshStatus();
+    setInterval(refreshStatus, 3000);
   </script>
 </body>
 </html>
