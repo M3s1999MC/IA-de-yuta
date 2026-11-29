@@ -21,7 +21,7 @@ function saveLocalStore(store) {
     fs.mkdirSync(path.dirname(historyFile), { recursive: true });
     fs.writeFileSync(historyFile, JSON.stringify(store, null, 2), "utf8");
   } catch {
-    // Ignorar si el sistema de archivos es efímero o de solo lectura
+    // Ignorar errores en disco efímero
   }
 }
 
