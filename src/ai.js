@@ -28,45 +28,45 @@ async function discoverCompatibleModels(forceRefresh = false) {
     return cachedModels;
   }
 
-  const pager = await ai.models.list();
-  const discovered = [];
+  try {
+    const pager = await ai.models.list();
+    const discovered = [];
 
-  for await (const item of pager) {
-    if (!supportsGenerateContent(item)) continue;
-    const cleanName = normalizeModelName(item.name);
-    // Evitamos modelos especializados que no son de chat/texto estándar
-    if (
-      !cleanName ||
-      cleanName.includes("embedding") ||
-      cleanName.includes("imagen") ||
-      cleanName.includes("veo") ||
-      cleanName.includes("lyria") ||
-      cleanName.includes("aqa")
-    ) {
-      continue;
+    for await (const item of pager) {
+      if (!supportsGenerateContent(item)) continue;
+      const cleanName = normalizeModelName(item.name);
+      if (
+        !cleanName ||
+        cleanName.includes("embedding") ||
+        cleanName.includes("imagen") ||
+        cleanName.includes("veo") ||
+        cleanName.includes("lyria") ||
+        cleanName.includes("aqa")
+      ) {
+        continue;
+      }
+      discovered.push(cleanName);
     }
-    discovered.push(cleanName);
+
+    const uniqueDiscovered = [...new Set(discovered)];
+    const ordered = [];
+    const addIfAvailable = (m) => {
+      if (uniqueDiscovered.includes(m) && !ordered.includes(m)) {
+        ordered.push(m);
+      }
+    };
+
+    if (lastWorkingModel) addIfAvailable(lastWorkingModel);
+    for (const pref of gemini.preferredModels) addIfAvailable(pref);
+    for (const found of uniqueDiscovered) addIfAvailable(found);
+
+    cachedModels = ordered.length > 0 ? ordered : [...gemini.preferredModels];
+    cacheExpiresAt = now + gemini.modelCacheMs;
+    return cachedModels;
+  } catch (err) {
+    console.warn("No se pudo listar modelos dinámicamente, usando respaldo:", err?.message || err);
+    return [...gemini.preferredModels];
   }
-
-  const uniqueDiscovered = [...new Set(discovered)];
-
-  // Ordenamos: primero el último que funcionó, luego los preferidos que existan, y luego el resto
-  const ordered = [];
-  const addIfAvailable = (m) => {
-    if (uniqueDiscovered.includes(m) && !ordered.includes(m)) {
-      ordered.push(m);
-    }
-  };
-
-  if (lastWorkingModel) addIfAvailable(lastWorkingModel);
-  for (const pref of gemini.preferredModels) addIfAvailable(pref);
-  for (const found of uniqueDiscovered) addIfAvailable(found);
-
-  // Si por algún motivo no se listó nada, usamos la lista preferida como respaldo
-  cachedModels = ordered.length > 0 ? ordered : [...gemini.preferredModels];
-  cacheExpiresAt = now + gemini.modelCacheMs;
-
-  return cachedModels;
 }
 
 function parseJsonResponse(rawText) {
@@ -133,16 +133,18 @@ async function generateYutaResponse({ isGroup, history }) {
     try {
       const result = await callModelWithPrompt(modelName, { isGroup, history });
       if (result.reply) {
+        if (lastWorkingModel !== modelName) {
+          console.log(`Yuta usando modelo de Gemini: ${modelName}`);
+        }
         lastWorkingModel = modelName;
         return result;
       }
     } catch (err) {
       lastError = err;
-      console.warn(`Modelo ${modelName} no disponible o con error, probando siguiente...`);
+      console.warn(`Modelo ${modelName} falló, probando siguiente...`);
     }
   }
 
-  // Si todos los modelos cacheados fallaron, refrescamos la lista una vez más
   candidates = await discoverCompatibleModels(true);
   for (const modelName of candidates) {
     try {
@@ -156,7 +158,7 @@ async function generateYutaResponse({ isGroup, history }) {
     }
   }
 
-  console.error("Ningún modelo de Gemini respondió correctamente:", lastError);
+  console.error("Ningún modelo de Gemini respondió:", lastError);
   return {
     reaction: "😔",
     reply:
