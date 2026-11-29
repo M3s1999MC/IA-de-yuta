@@ -1,49 +1,50 @@
 const fs = require("fs");
 const path = require("path");
-const Database = require("better-sqlite3");
-const { dbPath } = require("./config");
 
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-const db = new Database(dbPath);
+const historyFile = path.resolve("data/chat_history.json");
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS chat_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id TEXT NOT NULL,
-    sender_label TEXT NOT NULL,
-    is_bot INTEGER NOT NULL DEFAULT 0,
-    content TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_chat_created ON chat_messages (chat_id, id DESC);
-`);
+function loadStore() {
+  try {
+    if (!fs.existsSync(historyFile)) return {};
+    const raw = fs.readFileSync(historyFile, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
-const insertStmt = db.prepare(`
-  INSERT INTO chat_messages (chat_id, sender_label, is_bot, content, created_at)
-  VALUES (@chat_id, @sender_label, @is_bot, @content, @created_at)
-`);
-
-const selectRecentStmt = db.prepare(`
-  SELECT sender_label, is_bot, content
-  FROM chat_messages
-  WHERE chat_id = ?
-  ORDER BY id DESC
-  LIMIT ?
-`);
+function saveStore(store) {
+  fs.mkdirSync(path.dirname(historyFile), { recursive: true });
+  fs.writeFileSync(historyFile, JSON.stringify(store, null, 2), "utf8");
+}
 
 function saveMessage({ chatId, senderLabel, isBot = false, content }) {
   if (!chatId || !content) return;
-  insertStmt.run({
-    chat_id: chatId,
+  const store = loadStore();
+  if (!Array.isArray(store[chatId])) {
+    store[chatId] = [];
+  }
+
+  store[chatId].push({
     sender_label: senderLabel || (isBot ? "Yuta" : "Usuario"),
     is_bot: isBot ? 1 : 0,
     content,
     created_at: Date.now(),
   });
+
+  // Conserva los últimos 100 mensajes por chat para que el archivo no crezca sin control
+  if (store[chatId].length > 100) {
+    store[chatId] = store[chatId].slice(-100);
+  }
+
+  saveStore(store);
 }
 
 function getRecentMessages(chatId, limit = 14) {
-  return selectRecentStmt.all(chatId, limit).reverse();
+  const store = loadStore();
+  const list = Array.isArray(store[chatId]) ? store[chatId] : [];
+  return list.slice(-limit);
 }
 
 module.exports = {
