@@ -17,6 +17,17 @@ const { createQrApi } = require("./qrApi");
 
 let isStarting = false;
 
+function cleanPhoneNumber(raw = "") {
+  return String(raw).replace(/\D/g, "");
+}
+
+function formatEightCharCode(code = "") {
+  return String(code)
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toUpperCase()
+    .slice(0, 8);
+}
+
 function extractText(msg) {
   const m = msg.message;
   if (!m) return "";
@@ -38,9 +49,45 @@ async function startYutaBot() {
   if (isStarting) return;
   isStarting = true;
 
+  let activeSock = null;
+  let pendingPhone = cleanPhoneNumber(process.env.PAIR_PHONE || "");
+
+  async function requestCodeForPhone(phoneInput) {
+    const phone = cleanPhoneNumber(phoneInput);
+    if (!phone || phone.length < 8) {
+      throw new Error(
+        "Número inválido. Escríbelo con código de país, sin + ni espacios (ej. 573001234567)."
+      );
+    }
+
+    pendingPhone = phone;
+
+    if (!activeSock || !activeSock.ws?.isOpen) {
+      throw new Error(
+        "La conexión con WhatsApp aún se está iniciando. Espera 3 segundos y vuelve a intentarlo."
+      );
+    }
+
+    if (activeSock.authState?.creds?.registered) {
+      throw new Error("El bot ya está vinculado a WhatsApp.");
+    }
+
+    const rawCode = await activeSock.requestPairingCode(phone);
+    const code8 = formatEightCharCode(rawCode);
+
+    if (!code8 || code8.length < 6) {
+      throw new Error("WhatsApp no devolvió un código válido.");
+    }
+
+    qrApi.setPairingCode(code8, phone);
+    console.log(`Código de vinculación para ${phone}: ${code8}`);
+    return code8;
+  }
+
   const qrApi = createQrApi({
     port,
     token: qrToken,
+    onRequestPairingCode: requestCodeForPhone,
   });
 
   async function connectSocket() {
@@ -52,21 +99,50 @@ async function startYutaBot() {
       logger,
     });
 
+    activeSock = sock;
     sock.ev.on("creds.update", saveCreds);
 
-    sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
+    sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
       if (qr) {
         qrApi.setQr(qr);
         console.log("Nuevo QR listo en la ruta /qr.");
       }
 
+      if (
+        connection === "connecting" &&
+        !sock.authState.creds.registered &&
+        pendingPhone
+      ) {
+        setTimeout(async () => {
+          try {
+            if (!sock.authState?.creds?.registered && pendingPhone) {
+              const rawCode = await sock.requestPairingCode(pendingPhone);
+              const code8 = formatEightCharCode(rawCode);
+              if (code8) {
+                qrApi.setPairingCode(code8, pendingPhone);
+                console.log(`Código de 8 caracteres para ${pendingPhone}: ${code8}`);
+              }
+            }
+          } catch (err) {
+            console.warn(
+              "No se pudo pedir el código automáticamente:",
+              err?.message || err
+            );
+          }
+        }, 2000);
+      }
+
       if (connection === "open") {
+        pendingPhone = "";
         qrApi.setConnected();
         console.log("Yuta AI Bot conectado a WhatsApp.");
       } else if (connection === "close") {
         const code = lastDisconnect?.error?.output?.statusCode;
         const shouldReconnect = code !== DisconnectReason.loggedOut;
-        console.log("Conexión de WhatsApp cerrada. Reconectando:", shouldReconnect);
+        console.log(
+          "Conexión de WhatsApp cerrada. Reconectando:",
+          shouldReconnect
+        );
         if (shouldReconnect) {
           setTimeout(() => {
             connectSocket().catch((err) =>
@@ -91,8 +167,7 @@ async function startYutaBot() {
 
       const isGroup = chatId.endsWith("@g.us");
       const senderLabel =
-        msg.pushName ||
-        (msg.key.participant || chatId).split("@")[0];
+        msg.pushName || (msg.key.participant || chatId).split("@")[0];
 
       saveMessage({
         chatId,
