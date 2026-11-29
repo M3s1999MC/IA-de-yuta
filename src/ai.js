@@ -41,7 +41,8 @@ async function discoverCompatibleModels(forceRefresh = false) {
         cleanName.includes("imagen") ||
         cleanName.includes("veo") ||
         cleanName.includes("lyria") ||
-        cleanName.includes("aqa")
+        cleanName.includes("aqa") ||
+        cleanName.includes("tts")
       ) {
         continue;
       }
