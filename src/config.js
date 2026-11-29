@@ -2,7 +2,7 @@ const path = require("path");
 
 const preferredModels = (
   process.env.GEMINI_PREFERRED_MODELS ||
-  "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.5-pro,gemini-2.0-flash"
+  "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash,gemma-4-26b-a4b-it"
 )
   .split(",")
   .map((m) => m.trim().replace(/^models\//, ""))
@@ -16,6 +16,11 @@ module.exports = {
   port: Number(process.env.PORT || process.env.QR_PORT || 3000),
   qrToken: process.env.QR_TOKEN || "",
   databaseUrl: process.env.DATABASE_URL || "",
+  publicUrl:
+    process.env.PUBLIC_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    "https://ia-de-yuta.onrender.com",
+  pingIntervalMs: Number(process.env.PING_INTERVAL_MS || 5 * 60 * 1000),
   gemini: {
     apiKey: process.env.GEMINI_API_KEY || "",
     preferredModels,
