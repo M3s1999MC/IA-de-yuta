@@ -45,6 +45,14 @@ async function ensureTables() {
         CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_created
         ON chat_messages (chat_id, created_at DESC);
       `);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS chat_stickers (
+          hash_id TEXT PRIMARY KEY,
+          webp_base64 TEXT NOT NULL,
+          created_at BIGINT NOT NULL
+        );
+      `);
     })().catch((err) => {
       initializedPromise = null;
       throw err;
@@ -132,7 +140,46 @@ async function useNeonAuthState(sessionId = "yuta-bot") {
   };
 }
 
+async function saveStickerToDb(hashId, buffer) {
+  const db = await ensureTables();
+  if (!db || !hashId || !buffer) return false;
+
+  await db.query(
+    `
+    INSERT INTO chat_stickers (hash_id, webp_base64, created_at)
+    VALUES ($1, $2, $3)
+    ON CONFLICT (hash_id) DO NOTHING
+    `,
+    [hashId, buffer.toString("base64"), Date.now()]
+  );
+
+  // Mantener máximo 40 stickers en la tabla
+  await db.query(`
+    DELETE FROM chat_stickers
+    WHERE hash_id NOT IN (
+      SELECT hash_id FROM chat_stickers ORDER BY created_at DESC LIMIT 40
+    )
+  `);
+
+  return true;
+}
+
+async function loadAllStickersFromDb() {
+  const db = await ensureTables();
+  if (!db) return [];
+
+  const res = await db.query(
+    "SELECT hash_id, webp_base64 FROM chat_stickers ORDER BY created_at DESC LIMIT 40"
+  );
+  return res.rows.map((r) => ({
+    hashId: r.hash_id,
+    buffer: Buffer.from(r.webp_base64, "base64"),
+  }));
+}
+
 module.exports = {
   ensureTables,
   useNeonAuthState,
+  saveStickerToDb,
+  loadAllStickersFromDb,
 };
