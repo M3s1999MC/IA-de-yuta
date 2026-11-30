@@ -19,11 +19,16 @@ const {
 } = require("./config");
 const { saveMessage, getRecentMessages } = require("./db");
 const { useNeonAuthState } = require("./neonStore");
-const { generateYutaResponse } = require("./ai");
+const { generateYutaResponse, transcribeAudioBuffer } = require("./ai");
 const { createQrApi } = require("./qrApi");
 const { startKeepAlivePinger } = require("./pinger");
 
 const stickersDir = path.resolve("data/stickers");
+const COOLDOWN_MS = 5000;
+const lastReplyAt = new Map();
+const botSentMessageIds = new Set();
+const recentStickerFiles = [];
+
 let isStarting = false;
 
 function ensureStickersDir() {
@@ -41,8 +46,26 @@ function getSavedStickers() {
 function pickRandomSticker() {
   const files = getSavedStickers();
   if (files.length === 0) return null;
-  const idx = Math.floor(Math.random() * files.length);
-  return files[idx];
+
+  const unused = files.filter((f) => !recentStickerFiles.includes(f));
+  const pool = unused.length > 0 ? unused : files;
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+
+  recentStickerFiles.push(chosen);
+  if (recentStickerFiles.length > 12) {
+    recentStickerFiles.shift();
+  }
+  return chosen;
+}
+
+function trackBotSentMessage(msgKey) {
+  if (msgKey?.id) {
+    botSentMessageIds.add(msgKey.id);
+    if (botSentMessageIds.size > 500) {
+      const first = botSentMessageIds.values().next().value;
+      botSentMessageIds.delete(first);
+    }
+  }
 }
 
 async function saveIncomingSticker(msg, logger) {
@@ -79,6 +102,10 @@ async function saveIncomingSticker(msg, logger) {
   }
 }
 
+function normalizeJid(jid = "") {
+  return String(jid).split(":")[0].trim().toLowerCase();
+}
+
 function cleanPhoneNumber(raw = "") {
   return String(raw).replace(/\D/g, "");
 }
@@ -90,10 +117,79 @@ function formatEightCharCode(code = "") {
     .slice(0, 8);
 }
 
+function cleanDisplayHandle(name = "", fallbackJid = "") {
+  const rawName = String(name || "").trim();
+  if (rawName && !/^\+?\d{6,}$/.test(rawName)) {
+    return rawName.replace(/\s+/g, "_");
+  }
+  const num = normalizeJid(fallbackJid).replace(/@.+$/, "").replace(/\D/g, "");
+  return num || "usuario";
+}
+
+function classifySender(msg, sock) {
+  const rawJid = normalizeJid(
+    msg?.key?.participant || msg?.participant || msg?.key?.remoteJid || ""
+  );
+  const pushName = String(msg?.pushName || "").trim();
+  const displayName = pushName || rawJid.split("@")[0] || "Usuario";
+  const handle = cleanDisplayHandle(displayName, rawJid);
+
+  const botSelfJid = normalizeJid(sock?.user?.id || "");
+  const botSelfLid = normalizeJid(sock?.user?.lid || "");
+  const msgId = String(msg?.key?.id || "");
+
+  const isBot =
+    Boolean(msg?.key?.fromMe) ||
+    (rawJid && (rawJid === botSelfJid || rawJid === botSelfLid)) ||
+    /^(BAE5|3EB0|F0E|A5)/i.test(msgId) ||
+    (/\b(bot|assistant|ai\s*bot|sistema)\b/i.test(pushName) &&
+      !/^meta\s*ai$/i.test(pushName));
+
+  return {
+    jid: rawJid,
+    displayName,
+    handle,
+    role: isBot ? "bot" : "usuario_real",
+  };
+}
+
+function getQuotedInfo(msg) {
+  const ctx =
+    msg?.message?.extendedTextMessage?.contextInfo ||
+    msg?.message?.imageMessage?.contextInfo ||
+    msg?.message?.videoMessage?.contextInfo ||
+    msg?.message?.audioMessage?.contextInfo ||
+    {};
+
+  const quotedParticipant = normalizeJid(ctx.participant || "");
+  const quotedStanzaId = ctx.stanzaId || "";
+  const quotedText = String(
+    ctx.quotedMessage?.conversation ||
+      ctx.quotedMessage?.extendedTextMessage?.text ||
+      ctx.quotedMessage?.imageMessage?.caption ||
+      ctx.quotedMessage?.videoMessage?.caption ||
+      ""
+  ).trim();
+
+  return { quotedParticipant, quotedStanzaId, quotedText };
+}
+
+function isReplyingToYuta(msg, sock, quotedInfo) {
+  if (!quotedInfo) return false;
+  if (quotedInfo.quotedStanzaId && botSentMessageIds.has(quotedInfo.quotedStanzaId)) {
+    return true;
+  }
+  const botJid = normalizeJid(sock?.user?.id || "");
+  const botLid = normalizeJid(sock?.user?.lid || "");
+  const qPart = normalizeJid(quotedInfo.quotedParticipant || "");
+  return Boolean(qPart && ((botJid && qPart === botJid) || (botLid && qPart === botLid)));
+}
+
 function extractText(msg) {
   const m = msg.message;
   if (!m) return "";
   if (m.stickerMessage) return "[envió un sticker]";
+  if (m.audioMessage) return "[envió un audio]";
   return (
     m.conversation ||
     m.extendedTextMessage?.text ||
@@ -106,6 +202,23 @@ function extractText(msg) {
 function saysYuta(text) {
   const escaped = triggerWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`\\b${escaped}\\b`, "i").test(text);
+}
+
+function isSummaryRequest(text = "") {
+  return /\b(resumen|resume|resumir|qu[eé]\s+(pas[oó]|dijeron|hablaron)|de\s+qu[eé]\s+hablaron|ponme\s+al\s+d[ií]a)\b/i.test(
+    String(text || "")
+  );
+}
+
+function formatMentions(replyText, senderInfo) {
+  let output = String(replyText || "").trim();
+  output = output.replace(/@(\d{5,20})@(?:s\.whatsapp\.net|lid|g\.us)/gi, "@$1");
+  output = output.replace(
+    /(^|[\s([{"'¿¡])@(?:user|usuario)\b/gi,
+    `$1@${senderInfo.handle}`
+  );
+  const mentions = senderInfo.jid ? [senderInfo.jid] : [];
+  return { text: output, mentions };
 }
 
 async function startYutaBot() {
@@ -227,30 +340,67 @@ async function startYutaBot() {
       if (type !== "notify") return;
 
       const msg = messages[0];
-      if (!msg?.message || msg.key.fromMe) return;
+      if (!msg?.message) return;
+
+      if (msg.key?.fromMe && msg.key?.id && botSentMessageIds.has(msg.key.id)) {
+        return;
+      }
+      if (msg.key?.fromMe) return;
 
       const chatId = msg.key.remoteJid;
       if (!chatId || chatId === "status@broadcast") return;
 
       const isGroup = chatId.endsWith("@g.us");
-      const senderLabel =
-        msg.pushName || (msg.key.participant || chatId).split("@")[0];
+      const senderInfo = classifySender(msg, sock);
 
       if (msg.message.stickerMessage) {
         await saveIncomingSticker(msg, logger);
       }
 
-      const text = extractText(msg);
+      let text = extractText(msg);
+
+      if (msg.message.audioMessage) {
+        try {
+          const audioBuffer = await downloadMediaMessage(
+            msg,
+            "buffer",
+            {},
+            {
+              logger,
+              reuploadRequest: async () => msg,
+            }
+          );
+          const transcript = await transcribeAudioBuffer(
+            audioBuffer,
+            msg.message.audioMessage.mimetype || "audio/ogg"
+          );
+          if (transcript) {
+            text = `[Audio]: "${transcript}"`;
+          }
+        } catch {
+          // Si no se puede descargar el audio, conserva el marcador básico
+        }
+      }
+
       if (!text) return;
 
       await saveMessage({
         chatId,
-        senderLabel,
+        senderLabel: senderInfo.displayName,
         isBot: false,
         content: text,
       });
 
-      if (!saysYuta(text)) {
+      const quotedInfo = getQuotedInfo(msg);
+      const calledYuta = saysYuta(text);
+      const repliedToYuta = isReplyingToYuta(msg, sock, quotedInfo);
+
+      if (!calledYuta && !repliedToYuta) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - (lastReplyAt.get(chatId) || 0) < COOLDOWN_MS) {
         return;
       }
 
@@ -259,8 +409,15 @@ async function startYutaBot() {
 
         const history = await getRecentMessages(chatId, historyLimit);
         const availableStickersCount = getSavedStickers().length;
+        const wantsSummary = isSummaryRequest(text);
+
         const aiResult = await generateYutaResponse({
           isGroup,
+          senderName: senderInfo.displayName,
+          senderHandle: senderInfo.handle,
+          senderRole: senderInfo.role,
+          quotedText: quotedInfo.quotedText,
+          wantsSummary,
           history,
           availableStickersCount,
         });
@@ -277,26 +434,34 @@ async function startYutaBot() {
         }
 
         if (aiResult.reply) {
+          const formatted = formatMentions(aiResult.reply, senderInfo);
+          lastReplyAt.set(chatId, Date.now());
+
           await saveMessage({
             chatId,
             senderLabel: "Yuta",
             isBot: true,
-            content: aiResult.reply,
+            content: formatted.text,
           });
 
-          await sock.sendMessage(
+          const sent = await sock.sendMessage(
             chatId,
-            { text: aiResult.reply },
+            {
+              text: formatted.text,
+              mentions: formatted.mentions,
+            },
             { quoted: msg }
           );
+          trackBotSentMessage(sent?.key);
         }
 
         if (aiResult.sendSticker) {
           const stickerPath = pickRandomSticker();
           if (stickerPath) {
-            await sock.sendMessage(chatId, {
+            const sentSticker = await sock.sendMessage(chatId, {
               sticker: fs.readFileSync(stickerPath),
             });
+            trackBotSentMessage(sentSticker?.key);
           }
         }
       } catch (err) {
