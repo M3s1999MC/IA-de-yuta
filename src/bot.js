@@ -18,16 +18,22 @@ const {
   pingIntervalMs,
 } = require("./config");
 const { saveMessage, getRecentMessages } = require("./db");
-const { useNeonAuthState } = require("./neonStore");
+const {
+  useNeonAuthState,
+  saveStickerToDb,
+  loadAllStickersFromDb,
+} = require("./neonStore");
 const { generateYutaResponse, transcribeAudioBuffer } = require("./ai");
 const { createQrApi } = require("./qrApi");
 const { startKeepAlivePinger } = require("./pinger");
 
 const stickersDir = path.resolve("data/stickers");
-const COOLDOWN_MS = 5000;
+const COOLDOWN_MS = 3500;
 const lastReplyAt = new Map();
 const botSentMessageIds = new Set();
-const recentStickerFiles = [];
+const fastHistoryCache = new Map();
+const stickerPool = new Map(); // hashId -> Buffer
+const recentUsedStickers = [];
 
 let isStarting = false;
 
@@ -35,27 +41,50 @@ function ensureStickersDir() {
   fs.mkdirSync(stickersDir, { recursive: true });
 }
 
-function getSavedStickers() {
+async function hydrateStickers() {
   ensureStickersDir();
-  return fs
-    .readdirSync(stickersDir)
-    .filter((f) => f.endsWith(".webp"))
-    .map((f) => path.join(stickersDir, f));
+  // Cargar desde disco si hay alguno
+  for (const file of fs.readdirSync(stickersDir)) {
+    if (!file.endsWith(".webp")) continue;
+    const hashId = file.replace(/\.webp$/, "");
+    try {
+      const buf = fs.readFileSync(path.join(stickersDir, file));
+      if (buf.length > 0) stickerPool.set(hashId, buf);
+    } catch {
+      // Ignorar archivo corrupto
+    }
+  }
+
+  // Cargar desde Neon para sobrevivir reinicios
+  if (databaseUrl) {
+    try {
+      const rows = await loadAllStickersFromDb();
+      for (const item of rows) {
+        if (item.hashId && item.buffer?.length > 0) {
+          stickerPool.set(item.hashId, item.buffer);
+        }
+      }
+      console.log(`Stickers cargados en memoria: ${stickerPool.size}`);
+    } catch (err) {
+      console.warn("No se pudieron cargar stickers de Neon:", err?.message || err);
+    }
+  }
 }
 
-function pickRandomSticker() {
-  const files = getSavedStickers();
-  if (files.length === 0) return null;
+function pickRandomStickerBuffer() {
+  const entries = Array.from(stickerPool.entries());
+  if (entries.length === 0) return null;
 
-  const unused = files.filter((f) => !recentStickerFiles.includes(f));
-  const pool = unused.length > 0 ? unused : files;
-  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  const unused = entries.filter(([id]) => !recentUsedStickers.includes(id));
+  const candidates = unused.length > 0 ? unused : entries;
+  const [chosenId, chosenBuffer] =
+    candidates[Math.floor(Math.random() * candidates.length)];
 
-  recentStickerFiles.push(chosen);
-  if (recentStickerFiles.length > 12) {
-    recentStickerFiles.shift();
+  recentUsedStickers.push(chosenId);
+  if (recentUsedStickers.length > 15) {
+    recentUsedStickers.shift();
   }
-  return chosen;
+  return chosenBuffer;
 }
 
 function trackBotSentMessage(msgKey) {
@@ -68,38 +97,69 @@ function trackBotSentMessage(msgKey) {
   }
 }
 
-async function saveIncomingSticker(msg, logger) {
+async function saveIncomingSticker(msg, sock, logger) {
   const stickerMsg = msg.message?.stickerMessage;
   if (!stickerMsg) return false;
 
   try {
-    ensureStickersDir();
     const buffer = await downloadMediaMessage(
       msg,
       "buffer",
       {},
       {
         logger,
-        reuploadRequest: async () => msg,
+        reuploadRequest: sock.updateMediaMessage,
       }
     );
     if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
       return false;
     }
 
-    const hashHex = stickerMsg.fileSha256
-      ? Buffer.from(stickerMsg.fileSha256).toString("hex").slice(0, 16)
+    const hashId = stickerMsg.fileSha256
+      ? Buffer.from(stickerMsg.fileSha256).toString("hex").slice(0, 20)
       : `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-    const filePath = path.join(stickersDir, `${hashHex}.webp`);
-    if (!fs.existsSync(filePath)) {
-      fs.writeFileSync(filePath, buffer);
+    if (!stickerPool.has(hashId)) {
+      stickerPool.set(hashId, buffer);
+      if (stickerPool.size > 50) {
+        const oldestKey = stickerPool.keys().next().value;
+        stickerPool.delete(oldestKey);
+      }
+
+      ensureStickersDir();
+      fs.writeFileSync(path.join(stickersDir, `${hashId}.webp`), buffer);
+
+      if (databaseUrl) {
+        saveStickerToDb(hashId, buffer).catch(() => {});
+      }
+      console.log(`Nuevo sticker guardado del chat (total: ${stickerPool.size})`);
     }
     return true;
   } catch (err) {
     console.warn("No se pudo guardar sticker del chat:", err?.message || err);
     return false;
   }
+}
+
+function pushFastHistory(chatId, entry) {
+  const list = fastHistoryCache.get(chatId) || [];
+  list.push(entry);
+  if (list.length > 40) {
+    list.splice(0, list.length - 40);
+  }
+  fastHistoryCache.set(chatId, list);
+}
+
+async function getFastHistory(chatId, limit) {
+  const cached = fastHistoryCache.get(chatId);
+  if (cached && cached.length > 0) {
+    return cached.slice(-limit);
+  }
+  const fromDb = await getRecentMessages(chatId, limit);
+  if (fromDb.length > 0) {
+    fastHistoryCache.set(chatId, fromDb);
+  }
+  return fromDb;
 }
 
 function normalizeJid(jid = "") {
@@ -210,6 +270,10 @@ function isSummaryRequest(text = "") {
   );
 }
 
+function isStickerRequest(text = "") {
+  return /\b(sticker|stickers|stiker|stikers)\b/i.test(String(text || ""));
+}
+
 function formatMentions(replyText, senderInfo) {
   let output = String(replyText || "").trim();
   output = output.replace(/@(\d{5,20})@(?:s\.whatsapp\.net|lid|g\.us)/gi, "@$1");
@@ -224,6 +288,8 @@ function formatMentions(replyText, senderInfo) {
 async function startYutaBot() {
   if (isStarting) return;
   isStarting = true;
+
+  await hydrateStickers();
 
   let activeSock = null;
   let pendingPhone = cleanPhoneNumber(process.env.PAIR_PHONE || "");
@@ -354,12 +420,19 @@ async function startYutaBot() {
       const senderInfo = classifySender(msg, sock);
 
       if (msg.message.stickerMessage) {
-        await saveIncomingSticker(msg, logger);
+        saveIncomingSticker(msg, sock, logger).catch(() => {});
       }
 
       let text = extractText(msg);
+      if (!text) return;
 
-      if (msg.message.audioMessage) {
+      const quotedInfo = getQuotedInfo(msg);
+      const calledYuta = saysYuta(text);
+      const repliedToYuta = isReplyingToYuta(msg, sock, quotedInfo);
+      const shouldRespond = calledYuta || repliedToYuta;
+
+      // Solo transcribir audio si le hablan a Yuta o le responden directo
+      if (msg.message.audioMessage && shouldRespond) {
         try {
           const audioBuffer = await downloadMediaMessage(
             msg,
@@ -367,7 +440,7 @@ async function startYutaBot() {
             {},
             {
               logger,
-              reuploadRequest: async () => msg,
+              reuploadRequest: sock.updateMediaMessage,
             }
           );
           const transcript = await transcribeAudioBuffer(
@@ -378,24 +451,26 @@ async function startYutaBot() {
             text = `[Audio]: "${transcript}"`;
           }
         } catch {
-          // Si no se puede descargar el audio, conserva el marcador básico
+          // Mantener marcador básico
         }
       }
 
-      if (!text) return;
-
-      await saveMessage({
+      const userEntry = {
+        chat_id: chatId,
+        sender_label: senderInfo.displayName,
+        is_bot: 0,
+        content: text,
+        created_at: Date.now(),
+      };
+      pushFastHistory(chatId, userEntry);
+      saveMessage({
         chatId,
         senderLabel: senderInfo.displayName,
         isBot: false,
         content: text,
-      });
+      }).catch(() => {});
 
-      const quotedInfo = getQuotedInfo(msg);
-      const calledYuta = saysYuta(text);
-      const repliedToYuta = isReplyingToYuta(msg, sock, quotedInfo);
-
-      if (!calledYuta && !repliedToYuta) {
+      if (!shouldRespond) {
         return;
       }
 
@@ -405,11 +480,12 @@ async function startYutaBot() {
       }
 
       try {
-        await sock.sendPresenceUpdate("composing", chatId);
+        sock.sendPresenceUpdate("composing", chatId).catch(() => {});
 
-        const history = await getRecentMessages(chatId, historyLimit);
-        const availableStickersCount = getSavedStickers().length;
+        const history = await getFastHistory(chatId, historyLimit);
+        const availableStickersCount = stickerPool.size;
         const wantsSummary = isSummaryRequest(text);
+        const wantsStickerExplicitly = isStickerRequest(text);
 
         const aiResult = await generateYutaResponse({
           isGroup,
@@ -418,31 +494,41 @@ async function startYutaBot() {
           senderRole: senderInfo.role,
           quotedText: quotedInfo.quotedText,
           wantsSummary,
+          wantsStickerExplicitly,
           history,
           availableStickersCount,
         });
 
-        await sock.sendPresenceUpdate("paused", chatId);
+        sock.sendPresenceUpdate("paused", chatId).catch(() => {});
 
         if (aiResult.reaction) {
-          await sock.sendMessage(chatId, {
-            react: {
-              text: aiResult.reaction,
-              key: msg.key,
-            },
-          });
+          sock
+            .sendMessage(chatId, {
+              react: {
+                text: aiResult.reaction,
+                key: msg.key,
+              },
+            })
+            .catch(() => {});
         }
 
         if (aiResult.reply) {
           const formatted = formatMentions(aiResult.reply, senderInfo);
           lastReplyAt.set(chatId, Date.now());
 
-          await saveMessage({
+          pushFastHistory(chatId, {
+            chat_id: chatId,
+            sender_label: "Yuta",
+            is_bot: 1,
+            content: formatted.text,
+            created_at: Date.now(),
+          });
+          saveMessage({
             chatId,
             senderLabel: "Yuta",
             isBot: true,
             content: formatted.text,
-          });
+          }).catch(() => {});
 
           const sent = await sock.sendMessage(
             chatId,
@@ -455,11 +541,17 @@ async function startYutaBot() {
           trackBotSentMessage(sent?.key);
         }
 
-        if (aiResult.sendSticker) {
-          const stickerPath = pickRandomSticker();
-          if (stickerPath) {
+        const shouldSendSticker =
+          availableStickersCount > 0 &&
+          (aiResult.sendSticker ||
+            wantsStickerExplicitly ||
+            Math.random() < 0.35);
+
+        if (shouldSendSticker) {
+          const stickerBuf = pickRandomStickerBuffer();
+          if (stickerBuf) {
             const sentSticker = await sock.sendMessage(chatId, {
-              sticker: fs.readFileSync(stickerPath),
+              sticker: stickerBuf,
             });
             trackBotSentMessage(sentSticker?.key);
           }
