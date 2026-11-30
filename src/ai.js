@@ -4,7 +4,70 @@ const { gemini } = require("./config");
 const ai = gemini.apiKey ? new GoogleGenAI({ apiKey: gemini.apiKey }) : null;
 
 let activeModel = gemini.preferredModels[0] || "gemini-flash-lite-latest";
+let discoveredModelsCache = [];
+let discoveredExpiresAt = 0;
 const failedModels = new Set();
+
+function normalizeModelName(name = "") {
+  return String(name).replace(/^models\//, "").trim();
+}
+
+function isExcludedModel(name = "") {
+  return (
+    !name ||
+    name.includes("embedding") ||
+    name.includes("imagen") ||
+    name.includes("veo") ||
+    name.includes("lyria") ||
+    name.includes("aqa") ||
+    name.includes("tts")
+  );
+}
+
+async function discoverModels(forceRefresh = false) {
+  if (!ai) return [];
+
+  const now = Date.now();
+  if (!forceRefresh && discoveredModelsCache.length > 0 && now < discoveredExpiresAt) {
+    return discoveredModelsCache;
+  }
+
+  try {
+    const pager = await ai.models.list();
+    const list = [];
+
+    for await (const item of pager) {
+      const actions = item?.supportedActions;
+      if (Array.isArray(actions) && actions.length > 0 && !actions.includes("generateContent")) {
+        continue;
+      }
+      const clean = normalizeModelName(item?.name);
+      if (isExcludedModel(clean) || failedModels.has(clean)) continue;
+      if (!list.includes(clean)) list.push(clean);
+    }
+
+    if (list.length > 0) {
+      discoveredModelsCache = list;
+      discoveredExpiresAt = now + gemini.modelCacheMs;
+    }
+    return discoveredModelsCache;
+  } catch {
+    return [];
+  }
+}
+
+async function getCandidateModels() {
+  const discovered = await discoverModels(false);
+  const rawList = [
+    activeModel,
+    ...gemini.preferredModels,
+    ...discovered.filter((m) => /flash|gemma|pro/i.test(m)),
+  ];
+
+  return [...new Set(rawList.map(normalizeModelName))].filter(
+    (m) => m && !isExcludedModel(m) && !failedModels.has(m)
+  );
+}
 
 function buildYutaSystemPrompt() {
   return `
@@ -92,7 +155,6 @@ function parseJsonResponse(rawText) {
       return { reaction, reply, sendSticker };
     }
   } catch {
-    // Si no vino en JSON puro, intentar extraer "reply" o usar el texto limpio
     const match = clean.match(/"reply"\s*:\s*"([\s\S]*?)"\s*(?:,|})/);
     if (match && match[1]) {
       return {
@@ -149,11 +211,9 @@ async function transcribeAudioBuffer(buffer, mimeType = "audio/ogg") {
     return "";
   }
 
-  const modelsToTry = [activeModel, ...gemini.preferredModels].filter(
-    (m, i, arr) => m && arr.indexOf(m) === i && !failedModels.has(m)
-  );
+  const modelsToTry = await getCandidateModels();
 
-  for (const modelName of modelsToTry.slice(0, 2)) {
+  for (const modelName of modelsToTry.slice(0, 3)) {
     try {
       const response = await withTimeout(
         ai.models.generateContent({
@@ -195,12 +255,9 @@ async function generateYutaResponse(payloadData) {
     };
   }
 
-  const ordered = [activeModel, ...gemini.preferredModels].filter(
-    (m, i, arr) => m && arr.indexOf(m) === i && !failedModels.has(m)
-  );
-  const candidates = ordered.length > 0 ? ordered : gemini.preferredModels;
-
+  let candidates = await getCandidateModels();
   let lastError = null;
+
   for (const modelName of candidates) {
     try {
       const result = await callModelWithPrompt(modelName, payloadData);
@@ -214,14 +271,30 @@ async function generateYutaResponse(payloadData) {
     } catch (err) {
       lastError = err;
       const msg = String(err?.message || err);
-      if (/404|not found|not supported/i.test(msg)) {
+      if (/404|NOT_FOUND|not found|not supported|no longer available/i.test(msg)) {
         failedModels.add(modelName);
       }
-      console.warn(`Modelo ${modelName} falló: ${msg}`);
+      console.warn(`Modelo ${modelName} falló: ${msg.slice(0, 180)}`);
     }
   }
 
-  console.error("Ningún modelo de Gemini respondió. Último error:", lastError?.message || lastError);
+  // Refrescar lista descubierta si todos los anteriores fallaron
+  await discoverModels(true);
+  candidates = await getCandidateModels();
+
+  for (const modelName of candidates) {
+    try {
+      const result = await callModelWithPrompt(modelName, payloadData);
+      if (result.reply) {
+        activeModel = modelName;
+        return result;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  console.error("Ningún modelo de Gemini respondió:", lastError?.message || lastError);
   return {
     reaction: "😔",
     reply: "Eh... perdón, me quedé un segundo pensando. ¿Me repites? 😅",
