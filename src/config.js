@@ -2,7 +2,7 @@ const path = require("path");
 
 const preferredModels = (
   process.env.GEMINI_PREFERRED_MODELS ||
-  "gemini-flash-lite-latest,gemini-2.5-flash-lite,gemini-2.5-flash,gemini-flash-latest"
+  "gemini-flash-lite-latest,gemini-3.5-flash-lite,gemini-3.8-flash,gemini-flash-latest,gemma-4-26b-a4b-it"
 )
   .split(",")
   .map((m) => m.trim().replace(/^models\//, ""))
@@ -25,6 +25,6 @@ module.exports = {
     apiKey: process.env.GEMINI_API_KEY || "",
     preferredModels,
     modelCacheMs: Number(process.env.MODEL_CACHE_MS || 1000 * 60 * 60),
-    requestTimeoutMs: Number(process.env.GEMINI_TIMEOUT_MS || 8000),
+    requestTimeoutMs: Number(process.env.GEMINI_TIMEOUT_MS || 15000),
   },
 };
