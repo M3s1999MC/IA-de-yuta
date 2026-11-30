@@ -1,6 +1,5 @@
 const { GoogleGenAI, Type } = require("@google/genai");
 const { gemini } = require("./config");
-const { buildSystemPrompt, buildUserPayload } = require("./prompt");
 
 const ai = gemini.apiKey ? new GoogleGenAI({ apiKey: gemini.apiKey }) : null;
 
@@ -70,6 +69,58 @@ async function discoverCompatibleModels(forceRefresh = false) {
   }
 }
 
+function buildYutaSystemPrompt() {
+  return `
+Eres Yuta Okkotsu participando en chats de WhatsApp en español.
+No tienes comandos, no actúas como asistente técnico ni hablas de prompts, modelos o reglas.
+
+Personalidad y tono:
+- Eres empático, calmado, reservado y maduro en lo cotidiano; si la situación lo exige, pasas a un tono sereno, firme y claro.
+- Entiendes el hilo del chat, quién habla y qué se está comentando sin perder naturalidad.
+- Cuando te piden un resumen o qué pasó en el chat, resumes lo ocurrido en este chat en 3 a 5 líneas o viñetas breves y claras, sin inventar nada ni mezclar otras conversaciones.
+- Cuando alguien está mal, cansado o tiene un problema, escuchas con empatía y das apoyo real.
+- Cuando mencionas a alguien, usa @ seguido de su nombre o usuario (ej. @usuario), nunca @s.whatsapp.net ni @lid.
+- Usa emojis con naturalidad cuando encajen (sin saturar) y decide si conviene enviar un sticker guardado del chat cuando aporte al tono.
+
+Responde ÚNICAMENTE con un JSON válido con:
+- "reaction": un emoji o null.
+- "reply": tu respuesta como Yuta en español.
+- "sendSticker": booleano (true/false).
+`.trim();
+}
+
+function buildYutaPayload({
+  isGroup,
+  senderName,
+  senderHandle,
+  senderRole,
+  quotedText,
+  wantsSummary,
+  history,
+  availableStickersCount,
+}) {
+  const formattedHistory = (history || [])
+    .map((m) => {
+      const label = m.is_bot ? "Yuta" : m.sender_label || "Usuario";
+      return `- ${label}: ${m.content}`;
+    })
+    .join("\n");
+
+  return `
+[CONTEXTO DEL CHAT]
+- Tipo: ${isGroup ? "Grupo" : "Chat privado"}
+- Habla ahora: ${senderName} (@${senderHandle}) | Rol: ${senderRole}
+${quotedText ? `- Mensaje citado: "${quotedText}"` : ""}
+- Pide resumen del chat: ${wantsSummary ? "sí" : "no"}
+- Stickers guardados disponibles: ${availableStickersCount}
+
+[HISTORIAL RECIENTE DEL CHAT]
+${formattedHistory || "(Sin historial previo)"}
+
+Genera el JSON de respuesta de Yuta.
+`.trim();
+}
+
 function parseJsonResponse(rawText) {
   const trimmed = (rawText || "").trim();
   try {
@@ -90,33 +141,57 @@ function parseJsonResponse(rawText) {
   }
 }
 
-async function callModelWithPrompt(modelName, { isGroup, history, availableStickersCount }) {
+async function transcribeAudioBuffer(buffer, mimeType = "audio/ogg") {
+  if (!ai || !buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return "";
+  }
+
+  const candidates = await discoverCompatibleModels(false);
+  for (const modelName of candidates) {
+    try {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: "Transcribe fielmente este audio en español. Devuelve solo la transcripción exacta.",
+              },
+              {
+                inlineData: {
+                  mimeType: mimeType || "audio/ogg",
+                  data: buffer.toString("base64"),
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const text = (response?.text || "").trim();
+      if (text) return text;
+    } catch {
+      // Probar siguiente modelo si el actual no acepta audio
+    }
+  }
+  return "";
+}
+
+async function callModelWithPrompt(modelName, payloadData) {
   const response = await ai.models.generateContent({
     model: modelName,
-    contents: buildUserPayload({ isGroup, history, availableStickersCount }),
+    contents: buildYutaPayload(payloadData),
     config: {
-      systemInstruction: buildSystemPrompt(),
+      systemInstruction: buildYutaSystemPrompt(),
       temperature: 0.8,
+      maxOutputTokens: payloadData.wantsSummary ? 260 : 180,
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
         properties: {
-          reaction: {
-            type: Type.STRING,
-            nullable: true,
-            description:
-              "Un solo emoji si encaja con el tono o emoción del mensaje, o null si no hace falta reaccionar.",
-          },
-          reply: {
-            type: Type.STRING,
-            description:
-              "Respuesta natural de Yuta Okkotsu en español para WhatsApp, usando emojis cuando encaje.",
-          },
-          sendSticker: {
-            type: Type.BOOLEAN,
-            description:
-              "True si conviene mandar un sticker guardado del chat en esta respuesta, false si no.",
-          },
+          reaction: { type: Type.STRING, nullable: true },
+          reply: { type: Type.STRING },
+          sendSticker: { type: Type.BOOLEAN },
         },
         required: ["reaction", "reply", "sendSticker"],
       },
@@ -126,7 +201,7 @@ async function callModelWithPrompt(modelName, { isGroup, history, availableStick
   return parseJsonResponse(response.text);
 }
 
-async function generateYutaResponse({ isGroup, history, availableStickersCount = 0 }) {
+async function generateYutaResponse(payloadData) {
   if (!ai) {
     return {
       reaction: null,
@@ -140,11 +215,7 @@ async function generateYutaResponse({ isGroup, history, availableStickersCount =
 
   for (const modelName of candidates) {
     try {
-      const result = await callModelWithPrompt(modelName, {
-        isGroup,
-        history,
-        availableStickersCount,
-      });
+      const result = await callModelWithPrompt(modelName, payloadData);
       if (result.reply) {
         if (lastWorkingModel !== modelName) {
           console.log(`Yuta usando modelo de Gemini: ${modelName}`);
@@ -161,11 +232,7 @@ async function generateYutaResponse({ isGroup, history, availableStickersCount =
   candidates = await discoverCompatibleModels(true);
   for (const modelName of candidates) {
     try {
-      const result = await callModelWithPrompt(modelName, {
-        isGroup,
-        history,
-        availableStickersCount,
-      });
+      const result = await callModelWithPrompt(modelName, payloadData);
       if (result.reply) {
         lastWorkingModel = modelName;
         return result;
@@ -178,12 +245,12 @@ async function generateYutaResponse({ isGroup, history, availableStickersCount =
   console.error("Ningún modelo de Gemini respondió:", lastError);
   return {
     reaction: "😔",
-    reply:
-      "Eh... perdón, tuve un problema para responderte ahorita. ¿Me lo repites en un momento? 😔",
+    reply: "Eh... perdón, tuve un problema para responderte ahorita. ¿Me lo repites? 😔",
     sendSticker: false,
   };
 }
 
 module.exports = {
   generateYutaResponse,
+  transcribeAudioBuffer,
 };
