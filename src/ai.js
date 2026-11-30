@@ -1,4 +1,4 @@
-const { GoogleGenAI, Type } = require("@google/genai");
+const { GoogleGenAI } = require("@google/genai");
 const { gemini } = require("./config");
 
 const ai = gemini.apiKey ? new GoogleGenAI({ apiKey: gemini.apiKey }) : null;
@@ -16,12 +16,10 @@ Personalidad y estilo:
 - Respondes corto y natural en charla normal (1 a 2 frases). Si te piden un resumen del chat, resumes en 3 a 5 líneas o viñetas breves y claras.
 - Cuando mencionas a alguien, usa @ seguido de su nombre o usuario (ej. @usuario), nunca @s.whatsapp.net ni @lid.
 - Usa emojis naturales cuando encajen con el mensaje (sin saturar).
-- Cuando haya stickers disponibles en el chat, pon "sendSticker": true con frecuencia moderada (aprox. 35%-45% de las veces o siempre que el mensaje sea chiste, saludo, reacción divertida o pidan sticker) para acompañar la conversación.
+- Cuando haya stickers disponibles en el chat, pon "sendSticker": true de vez en cuando (o si piden sticker) para acompañar la conversación.
 
-Responde ÚNICAMENTE con un objeto JSON válido con:
-- "reaction": un emoji o null.
-- "reply": tu respuesta en español como Yuta.
-- "sendSticker": booleano (true o false).
+Responde ÚNICAMENTE con un JSON válido (sin bloques de código markdown) con esta estructura exacta:
+{"reaction": "emoji o null", "reply": "tu respuesta como Yuta", "sendSticker": false}
 `.trim();
 }
 
@@ -55,28 +53,61 @@ ${quotedText ? `- Mensaje citado: "${quotedText}"` : ""}
 [HISTORIAL RECIENTE]
 ${formattedHistory || "(Sin historial previo)"}
 
-Genera el JSON de respuesta de Yuta.
+Responde solo con el objeto JSON.
 `.trim();
 }
 
+function extractTextFromResponse(response) {
+  if (!response) return "";
+  if (typeof response.text === "string" && response.text.trim()) {
+    return response.text.trim();
+  }
+  const parts = response?.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts)) {
+    return parts
+      .map((p) => (typeof p?.text === "string" ? p.text : ""))
+      .join("")
+      .trim();
+  }
+  return "";
+}
+
 function parseJsonResponse(rawText) {
-  const trimmed = (rawText || "").trim();
+  let clean = String(rawText || "").trim();
+  clean = clean
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
   try {
-    const parsed = JSON.parse(trimmed);
+    const parsed = JSON.parse(clean);
     const reaction =
       typeof parsed.reaction === "string" && parsed.reaction.trim()
         ? parsed.reaction.trim()
         : null;
     const reply = typeof parsed.reply === "string" ? parsed.reply.trim() : "";
     const sendSticker = Boolean(parsed.sendSticker);
-    return { reaction, reply, sendSticker };
+    if (reply) {
+      return { reaction, reply, sendSticker };
+    }
   } catch {
-    return {
-      reaction: null,
-      reply: trimmed,
-      sendSticker: false,
-    };
+    // Si no vino en JSON puro, intentar extraer "reply" o usar el texto limpio
+    const match = clean.match(/"reply"\s*:\s*"([\s\S]*?)"\s*(?:,|})/);
+    if (match && match[1]) {
+      return {
+        reaction: null,
+        reply: match[1].replace(/\\n/g, "\n").trim(),
+        sendSticker: /"sendSticker"\s*:\s*true/i.test(clean),
+      };
+    }
   }
+
+  return {
+    reaction: null,
+    reply: clean,
+    sendSticker: false,
+  };
 }
 
 function withTimeout(promise, ms) {
@@ -89,6 +120,8 @@ function withTimeout(promise, ms) {
 }
 
 async function callModelWithPrompt(modelName, payloadData) {
+  const timeoutMs = Math.max(gemini.requestTimeoutMs || 8000, 15000);
+
   const response = await withTimeout(
     ai.models.generateContent({
       model: modelName,
@@ -96,23 +129,19 @@ async function callModelWithPrompt(modelName, payloadData) {
       config: {
         systemInstruction: buildYutaSystemPrompt(),
         temperature: 0.8,
-        maxOutputTokens: payloadData.wantsSummary ? 240 : 160,
+        maxOutputTokens: payloadData.wantsSummary ? 260 : 180,
         responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            reaction: { type: Type.STRING, nullable: true },
-            reply: { type: Type.STRING },
-            sendSticker: { type: Type.BOOLEAN },
-          },
-          required: ["reaction", "reply", "sendSticker"],
-        },
       },
     }),
-    gemini.requestTimeoutMs
+    timeoutMs
   );
 
-  return parseJsonResponse(response.text);
+  const rawText = extractTextFromResponse(response);
+  if (!rawText) {
+    throw new Error("Respuesta vacía de Gemini");
+  }
+
+  return parseJsonResponse(rawText);
 }
 
 async function transcribeAudioBuffer(buffer, mimeType = "audio/ogg") {
@@ -146,9 +175,9 @@ async function transcribeAudioBuffer(buffer, mimeType = "audio/ogg") {
             },
           ],
         }),
-        6000
+        10000
       );
-      const text = (response?.text || "").trim();
+      const text = extractTextFromResponse(response);
       if (text) return text;
     } catch {
       // Probar siguiente
@@ -188,11 +217,11 @@ async function generateYutaResponse(payloadData) {
       if (/404|not found|not supported/i.test(msg)) {
         failedModels.add(modelName);
       }
-      console.warn(`Modelo ${modelName} falló (${msg}), probando siguiente...`);
+      console.warn(`Modelo ${modelName} falló: ${msg}`);
     }
   }
 
-  console.error("Ningún modelo de Gemini respondió:", lastError);
+  console.error("Ningún modelo de Gemini respondió. Último error:", lastError?.message || lastError);
   return {
     reaction: "😔",
     reply: "Eh... perdón, me quedé un segundo pensando. ¿Me repites? 😅",
