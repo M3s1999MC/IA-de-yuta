@@ -3,89 +3,25 @@ const { gemini } = require("./config");
 
 const ai = gemini.apiKey ? new GoogleGenAI({ apiKey: gemini.apiKey }) : null;
 
-let cachedModels = [];
-let cacheExpiresAt = 0;
-let lastWorkingModel = null;
-
-function normalizeModelName(name = "") {
-  return String(name).replace(/^models\//, "").trim();
-}
-
-function supportsGenerateContent(modelInfo) {
-  const actions = modelInfo?.supportedActions;
-  if (Array.isArray(actions) && actions.length > 0) {
-    return actions.includes("generateContent");
-  }
-  return true;
-}
-
-async function discoverCompatibleModels(forceRefresh = false) {
-  if (!ai) return [];
-
-  const now = Date.now();
-  if (!forceRefresh && cachedModels.length > 0 && now < cacheExpiresAt) {
-    return cachedModels;
-  }
-
-  try {
-    const pager = await ai.models.list();
-    const discovered = [];
-
-    for await (const item of pager) {
-      if (!supportsGenerateContent(item)) continue;
-      const cleanName = normalizeModelName(item.name);
-      if (
-        !cleanName ||
-        cleanName.includes("embedding") ||
-        cleanName.includes("imagen") ||
-        cleanName.includes("veo") ||
-        cleanName.includes("lyria") ||
-        cleanName.includes("aqa") ||
-        cleanName.includes("tts")
-      ) {
-        continue;
-      }
-      discovered.push(cleanName);
-    }
-
-    const uniqueDiscovered = [...new Set(discovered)];
-    const ordered = [];
-    const addIfAvailable = (m) => {
-      if (uniqueDiscovered.includes(m) && !ordered.includes(m)) {
-        ordered.push(m);
-      }
-    };
-
-    if (lastWorkingModel) addIfAvailable(lastWorkingModel);
-    for (const pref of gemini.preferredModels) addIfAvailable(pref);
-    for (const found of uniqueDiscovered) addIfAvailable(found);
-
-    cachedModels = ordered.length > 0 ? ordered : [...gemini.preferredModels];
-    cacheExpiresAt = now + gemini.modelCacheMs;
-    return cachedModels;
-  } catch (err) {
-    console.warn("No se pudo listar modelos dinámicamente, usando respaldo:", err?.message || err);
-    return [...gemini.preferredModels];
-  }
-}
+let activeModel = gemini.preferredModels[0] || "gemini-flash-lite-latest";
+const failedModels = new Set();
 
 function buildYutaSystemPrompt() {
   return `
 Eres Yuta Okkotsu participando en chats de WhatsApp en español.
 No tienes comandos, no actúas como asistente técnico ni hablas de prompts, modelos o reglas.
 
-Personalidad y tono:
-- Eres empático, calmado, reservado y maduro en lo cotidiano; si la situación lo exige, pasas a un tono sereno, firme y claro.
-- Entiendes el hilo del chat, quién habla y qué se está comentando sin perder naturalidad.
-- Cuando te piden un resumen o qué pasó en el chat, resumes lo ocurrido en este chat en 3 a 5 líneas o viñetas breves y claras, sin inventar nada ni mezclar otras conversaciones.
-- Cuando alguien está mal, cansado o tiene un problema, escuchas con empatía y das apoyo real.
+Personalidad y estilo:
+- Eres empático, calmado, reservado y cercano en lo cotidiano; si el tema es serio o alguien necesita apoyo, eres firme, claro y atento.
+- Respondes corto y natural en charla normal (1 a 2 frases). Si te piden un resumen del chat, resumes en 3 a 5 líneas o viñetas breves y claras.
 - Cuando mencionas a alguien, usa @ seguido de su nombre o usuario (ej. @usuario), nunca @s.whatsapp.net ni @lid.
-- Usa emojis con naturalidad cuando encajen (sin saturar) y decide si conviene enviar un sticker guardado del chat cuando aporte al tono.
+- Usa emojis naturales cuando encajen con el mensaje (sin saturar).
+- Cuando haya stickers disponibles en el chat, pon "sendSticker": true con frecuencia moderada (aprox. 35%-45% de las veces o siempre que el mensaje sea chiste, saludo, reacción divertida o pidan sticker) para acompañar la conversación.
 
-Responde ÚNICAMENTE con un JSON válido con:
+Responde ÚNICAMENTE con un objeto JSON válido con:
 - "reaction": un emoji o null.
-- "reply": tu respuesta como Yuta en español.
-- "sendSticker": booleano (true/false).
+- "reply": tu respuesta en español como Yuta.
+- "sendSticker": booleano (true o false).
 `.trim();
 }
 
@@ -96,6 +32,7 @@ function buildYutaPayload({
   senderRole,
   quotedText,
   wantsSummary,
+  wantsStickerExplicitly,
   history,
   availableStickersCount,
 }) {
@@ -112,9 +49,10 @@ function buildYutaPayload({
 - Habla ahora: ${senderName} (@${senderHandle}) | Rol: ${senderRole}
 ${quotedText ? `- Mensaje citado: "${quotedText}"` : ""}
 - Pide resumen del chat: ${wantsSummary ? "sí" : "no"}
-- Stickers guardados disponibles: ${availableStickersCount}
+- Pide sticker explícitamente: ${wantsStickerExplicitly ? "sí" : "no"}
+- Stickers disponibles del chat: ${availableStickersCount}
 
-[HISTORIAL RECIENTE DEL CHAT]
+[HISTORIAL RECIENTE]
 ${formattedHistory || "(Sin historial previo)"}
 
 Genera el JSON de respuesta de Yuta.
@@ -141,64 +79,82 @@ function parseJsonResponse(rawText) {
   }
 }
 
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`Timeout Gemini (${ms}ms)`)), ms)
+    ),
+  ]);
+}
+
+async function callModelWithPrompt(modelName, payloadData) {
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: modelName,
+      contents: buildYutaPayload(payloadData),
+      config: {
+        systemInstruction: buildYutaSystemPrompt(),
+        temperature: 0.8,
+        maxOutputTokens: payloadData.wantsSummary ? 240 : 160,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            reaction: { type: Type.STRING, nullable: true },
+            reply: { type: Type.STRING },
+            sendSticker: { type: Type.BOOLEAN },
+          },
+          required: ["reaction", "reply", "sendSticker"],
+        },
+      },
+    }),
+    gemini.requestTimeoutMs
+  );
+
+  return parseJsonResponse(response.text);
+}
+
 async function transcribeAudioBuffer(buffer, mimeType = "audio/ogg") {
   if (!ai || !buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
     return "";
   }
 
-  const candidates = await discoverCompatibleModels(false);
-  for (const modelName of candidates) {
+  const modelsToTry = [activeModel, ...gemini.preferredModels].filter(
+    (m, i, arr) => m && arr.indexOf(m) === i && !failedModels.has(m)
+  );
+
+  for (const modelName of modelsToTry.slice(0, 2)) {
     try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: "Transcribe fielmente este audio en español. Devuelve solo la transcripción exacta.",
-              },
-              {
-                inlineData: {
-                  mimeType: mimeType || "audio/ogg",
-                  data: buffer.toString("base64"),
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: "Transcribe fielmente este audio en español. Devuelve solo la transcripción exacta.",
                 },
-              },
-            ],
-          },
-        ],
-      });
+                {
+                  inlineData: {
+                    mimeType: mimeType || "audio/ogg",
+                    data: buffer.toString("base64"),
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+        6000
+      );
       const text = (response?.text || "").trim();
       if (text) return text;
     } catch {
-      // Probar siguiente modelo si el actual no acepta audio
+      // Probar siguiente
     }
   }
   return "";
-}
-
-async function callModelWithPrompt(modelName, payloadData) {
-  const response = await ai.models.generateContent({
-    model: modelName,
-    contents: buildYutaPayload(payloadData),
-    config: {
-      systemInstruction: buildYutaSystemPrompt(),
-      temperature: 0.8,
-      maxOutputTokens: payloadData.wantsSummary ? 260 : 180,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          reaction: { type: Type.STRING, nullable: true },
-          reply: { type: Type.STRING },
-          sendSticker: { type: Type.BOOLEAN },
-        },
-        required: ["reaction", "reply", "sendSticker"],
-      },
-    },
-  });
-
-  return parseJsonResponse(response.text);
 }
 
 async function generateYutaResponse(payloadData) {
@@ -210,42 +166,36 @@ async function generateYutaResponse(payloadData) {
     };
   }
 
-  let candidates = await discoverCompatibleModels(false);
-  let lastError = null;
+  const ordered = [activeModel, ...gemini.preferredModels].filter(
+    (m, i, arr) => m && arr.indexOf(m) === i && !failedModels.has(m)
+  );
+  const candidates = ordered.length > 0 ? ordered : gemini.preferredModels;
 
+  let lastError = null;
   for (const modelName of candidates) {
     try {
       const result = await callModelWithPrompt(modelName, payloadData);
       if (result.reply) {
-        if (lastWorkingModel !== modelName) {
+        if (activeModel !== modelName) {
           console.log(`Yuta usando modelo de Gemini: ${modelName}`);
         }
-        lastWorkingModel = modelName;
+        activeModel = modelName;
         return result;
       }
     } catch (err) {
       lastError = err;
-      console.warn(`Modelo ${modelName} falló, probando siguiente...`);
-    }
-  }
-
-  candidates = await discoverCompatibleModels(true);
-  for (const modelName of candidates) {
-    try {
-      const result = await callModelWithPrompt(modelName, payloadData);
-      if (result.reply) {
-        lastWorkingModel = modelName;
-        return result;
+      const msg = String(err?.message || err);
+      if (/404|not found|not supported/i.test(msg)) {
+        failedModels.add(modelName);
       }
-    } catch (err) {
-      lastError = err;
+      console.warn(`Modelo ${modelName} falló (${msg}), probando siguiente...`);
     }
   }
 
   console.error("Ningún modelo de Gemini respondió:", lastError);
   return {
     reaction: "😔",
-    reply: "Eh... perdón, tuve un problema para responderte ahorita. ¿Me lo repites? 😔",
+    reply: "Eh... perdón, me quedé un segundo pensando. ¿Me repites? 😅",
     sendSticker: false,
   };
 }
