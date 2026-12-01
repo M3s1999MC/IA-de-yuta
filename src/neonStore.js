@@ -153,7 +153,6 @@ async function saveStickerToDb(hashId, buffer) {
     [hashId, buffer.toString("base64"), Date.now()]
   );
 
-  // Mantener máximo 40 stickers en la tabla
   await db.query(`
     DELETE FROM chat_stickers
     WHERE hash_id NOT IN (
