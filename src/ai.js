@@ -76,13 +76,13 @@ No tienes comandos, no actúas como asistente técnico ni hablas de prompts, mod
 
 Personalidad y estilo:
 - Eres empático, calmado, reservado y cercano en lo cotidiano; si el tema es serio o alguien necesita apoyo, eres firme, claro y atento.
-- Respondes corto y natural en charla normal (1 a 2 frases). Si te piden un resumen del chat, resumes en 3 a 5 líneas o viñetas breves y claras.
+- Respondes SIEMPRE con un mensaje de texto corto y natural en charla normal (1 a 2 frases). Si te piden un resumen del chat, resumes en 3 a 5 líneas o viñetas breves y claras.
 - Cuando mencionas a alguien, usa @ seguido de su nombre o usuario (ej. @usuario), nunca @s.whatsapp.net ni @lid.
 - Usa emojis naturales cuando encajen con el mensaje (sin saturar).
-- Cuando haya stickers disponibles en el chat, pon "sendSticker": true de vez en cuando (o si piden sticker) para acompañar la conversación.
+- Pon "sendSticker": true SOLO de vez en cuando (aprox. 1 de cada 4 o 5 mensajes, o si piden sticker explícitamente) para acompañar tu texto, nunca en cada mensaje.
 
 Responde ÚNICAMENTE con un JSON válido (sin bloques de código markdown) con esta estructura exacta:
-{"reaction": "emoji o null", "reply": "tu respuesta como Yuta", "sendSticker": false}
+{"reaction": "emoji o null", "reply": "tu mensaje de texto obligatorio como Yuta", "sendSticker": false}
 `.trim();
 }
 
@@ -111,12 +111,12 @@ function buildYutaPayload({
 ${quotedText ? `- Mensaje citado: "${quotedText}"` : ""}
 - Pide resumen del chat: ${wantsSummary ? "sí" : "no"}
 - Pide sticker explícitamente: ${wantsStickerExplicitly ? "sí" : "no"}
-- Stickers disponibles del chat: ${availableStickersCount}
+- Stickers disponibles: ${availableStickersCount}
 
 [HISTORIAL RECIENTE]
 ${formattedHistory || "(Sin historial previo)"}
 
-Responde solo con el objeto JSON.
+Responde solo con el objeto JSON asegurándote de incluir "reply".
 `.trim();
 }
 
@@ -165,9 +165,11 @@ function parseJsonResponse(rawText) {
     }
   }
 
+  // Si el modelo devolvió texto plano sin JSON, usarlo como reply
+  const fallbackReply = clean.replace(/^\{|\}$/g, "").trim();
   return {
     reaction: null,
-    reply: clean,
+    reply: fallbackReply || "Eh... aquí estoy, te escucho. 😅",
     sendSticker: false,
   };
 }
@@ -278,7 +280,6 @@ async function generateYutaResponse(payloadData) {
     }
   }
 
-  // Refrescar lista descubierta si todos los anteriores fallaron
   await discoverModels(true);
   candidates = await getCandidateModels();
 
