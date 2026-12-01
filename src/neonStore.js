@@ -63,6 +63,14 @@ async function ensureTables() {
   return db;
 }
 
+async function clearNeonAuthSession(sessionId = "yuta-bot") {
+  const db = await ensureTables();
+  if (!db) return;
+  await db.query("DELETE FROM whatsapp_auth WHERE id LIKE $1", [
+    `${sessionId}:%`,
+  ]);
+}
+
 function serialize(obj) {
   return JSON.stringify(obj, BufferJSON.replacer);
 }
@@ -117,14 +125,16 @@ async function useNeonAuthState(sessionId = "yuta-bot") {
           await Promise.all(
             ids.map(async (id) => {
               const data = await readData(`${type}-${id}`);
-              result[id] = data;
+              if (data !== null && data !== undefined) {
+                result[id] = data;
+              }
             })
           );
           return result;
         },
         set: async (data) => {
           const tasks = [];
-          for (const category of Object.keys(data)) {
+          for (const category of Object.keys(data || {})) {
             for (const id of Object.keys(data[category] || {})) {
               const value = data[category][id];
               tasks.push(writeData(`${category}-${id}`, value));
@@ -178,6 +188,7 @@ async function loadAllStickersFromDb() {
 
 module.exports = {
   ensureTables,
+  clearNeonAuthSession,
   useNeonAuthState,
   saveStickerToDb,
   loadAllStickersFromDb,
