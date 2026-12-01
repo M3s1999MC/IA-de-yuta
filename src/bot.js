@@ -1,13 +1,14 @@
 const fs = require("fs");
 const path = require("path");
 const P = require("pino");
+const baileysLib = require("@whiskeysockets/baileys");
 const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
-  fetchLatestBaileysVersion,
-} = require("@whiskeysockets/baileys");
+} = baileysLib;
+const fetchLatestWaWebVersion = baileysLib.fetchLatestWaWebVersion;
 const {
   authDir,
   historyLimit,
@@ -42,6 +43,74 @@ const recentUsedStickers = [];
 let isStarting = false;
 let isConnectingSocket = false;
 let reconnectTimer = null;
+
+// --- Versión de WhatsApp Web (fix del 405 "client too old") ------------------
+// WhatsApp rechaza con 405 las versiones antiguas antes de emitir el QR.
+// fetchLatestBaileysVersion() lee un JSON de GitHub que puede quedar atrasado,
+// así que se consulta la build real de web.whatsapp.com cuando es posible.
+const WA_VERSION_TTL_MS = 6 * 60 * 60 * 1000;
+// Versión que WhatsApp aceptaba el 2026-12-01. Es solo un último recurso: puede
+// caducar. Para fijar otra sin redeploy, define WA_VERSION en el entorno
+// (por ejemplo 2,3000,1056665813 o 2.3000.1056665813).
+const KNOWN_GOOD_WA_VERSION = [2, 3000, 1056665813];
+const MAX_CONSECUTIVE_405 = 3;
+const PAUSED_405_DELAY_MS = 10 * 60 * 1000;
+const CORRUPT_SESSION_CODES = [
+  DisconnectReason.badSession,
+  DisconnectReason.multideviceMismatch,
+].filter((code) => code !== undefined);
+
+let waVersionCache = { version: null, at: 0 };
+let waVersionFailures = 0;
+let waVersionBlockedUntil = 0;
+let force405Refresh = false;
+let consecutive405 = 0;
+
+function parseEnvWaVersion() {
+  const raw = process.env.WA_VERSION;
+  if (!raw) return null;
+  const parts = raw.split(/[.,\s]+/).filter(Boolean).map(Number);
+  return parts.length === 3 && parts.every(Number.isInteger) ? parts : null;
+}
+
+// Nunca lanza: siempre devuelve una versión para poder abrir el socket.
+// Orden: WA_VERSION (env) -> caché -> consulta en vivo -> última buena -> versión conocida.
+async function getWaVersion({ force = false } = {}) {
+  const pinned = parseEnvWaVersion();
+  if (pinned) return pinned;
+
+  if (!force && waVersionCache.version && Date.now() - waVersionCache.at < WA_VERSION_TTL_MS) {
+    return waVersionCache.version;
+  }
+  // Tras un fallo (p. ej. 429) no se vuelve a consultar hasta que termine el enfriamiento.
+  if (Date.now() < waVersionBlockedUntil) {
+    return waVersionCache.version || KNOWN_GOOD_WA_VERSION;
+  }
+
+  try {
+    if (typeof fetchLatestWaWebVersion !== "function") {
+      throw new Error("esta versión de Baileys no exporta fetchLatestWaWebVersion");
+    }
+    const live = await fetchLatestWaWebVersion({ timeout: 10000 });
+    if (!live || !Array.isArray(live.version) || live.isLatest === false) {
+      throw new Error(live?.error?.message || "respuesta sin versión válida");
+    }
+    waVersionCache = { version: live.version, at: Date.now() };
+    waVersionFailures = 0;
+    waVersionBlockedUntil = 0;
+    console.log(`Versión viva de WA Web: ${live.version.join(".")}`);
+    return live.version;
+  } catch (error) {
+    waVersionFailures += 1;
+    const cooldownMs = Math.min(60000 * 2 ** (waVersionFailures - 1), 30 * 60 * 1000);
+    waVersionBlockedUntil = Date.now() + cooldownMs;
+    const fallback = waVersionCache.version || KNOWN_GOOD_WA_VERSION;
+    console.warn(
+      `No se pudo consultar la versión viva de WA Web (${error.message}). Se usará ${fallback.join(".")} y no se volverá a consultar durante ${Math.round(cooldownMs / 1000)} s.`
+    );
+    return fallback;
+  }
+}
 
 function ensureStickersDir() {
   fs.mkdirSync(stickersDir, { recursive: true });
@@ -368,15 +437,35 @@ async function startYutaBot() {
     if (reconnectTimer) return;
     reconnectAttempts += 1;
 
-    // Si falla 8 veces seguidas con sesión registrada, limpiar sesión corrupta de Neon para pedir QR/código limpio
-    if (reconnectAttempts === 8 && databaseUrl) {
+    const isVersionRejected = reasonCode === 405;
+    if (isVersionRejected) {
+      // Un 405 suele indicar versión de WA Web rechazada: renovarla en el próximo intento.
+      force405Refresh = true;
+      consecutive405 += 1;
+    } else {
+      consecutive405 = 0;
+    }
+
+    // Si falla 8 veces seguidas con un error que indica sesión corrupta, limpiar la sesión de Neon.
+    // Nunca se borra la sesión por un 405: ese error no tiene que ver con las credenciales.
+    if (
+      reconnectAttempts === 8 &&
+      databaseUrl &&
+      CORRUPT_SESSION_CODES.includes(reasonCode)
+    ) {
       console.warn(
-        "Demasiados cierres seguidos; limpiando sesión vieja de Neon para permitir vinculación limpia..."
+        "Demasiados cierres seguidos por sesión corrupta; limpiando sesión vieja de Neon para permitir vinculación limpia..."
       );
       clearNeonAuthSession("yuta-bot").catch(() => {});
     }
 
-    const delayMs = Math.min(5000 * 2 ** Math.min(reconnectAttempts - 1, 4), 60000);
+    let delayMs = Math.min(5000 * 2 ** Math.min(reconnectAttempts - 1, 4), 60000);
+    if (isVersionRejected && consecutive405 >= MAX_CONSECUTIVE_405) {
+      delayMs = PAUSED_405_DELAY_MS;
+      console.error(
+        `Se detectaron ${consecutive405} cierres seguidos con código 405. Se espaciarán los reintentos a ${Math.round(delayMs / 60000)} min para no saturar a WhatsApp; revisa WA_VERSION o los logs.`
+      );
+    }
     console.log(
       `Conexión de WhatsApp cerrada (código: ${reasonCode || "n/a"}, intento ${reconnectAttempts}). Reintentando en ${Math.round(delayMs / 1000)}s...`
     );
@@ -400,13 +489,9 @@ async function startYutaBot() {
         : await useMultiFileAuthState(authDir);
       const logger = P({ level: "silent" });
 
-      let version;
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        version = latest?.version;
-      } catch {
-        version = undefined;
-      }
+      const version = await getWaVersion({ force: force405Refresh });
+      force405Refresh = false;
+      console.log(`Iniciando socket con WA Web ${version.join(".")}`);
 
       if (activeSock?.ws?.close) {
         try {
@@ -417,7 +502,7 @@ async function startYutaBot() {
       }
 
       const sock = makeWASocket({
-        ...(version ? { version } : {}),
+        version,
         auth: state,
         logger,
         browser: ["YutaBot", "Chrome", "124.0.0"],
@@ -431,6 +516,7 @@ async function startYutaBot() {
 
       sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
         if (qr) {
+          consecutive405 = 0;
           qrApi.setQr(qr);
           console.log("Nuevo QR listo en la ruta /qr.");
         }
@@ -462,6 +548,7 @@ async function startYutaBot() {
         if (connection === "open") {
           isConnectingSocket = false;
           reconnectAttempts = 0;
+          consecutive405 = 0;
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
