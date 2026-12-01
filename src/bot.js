@@ -16,6 +16,7 @@ const {
   databaseUrl,
   publicUrl,
   pingIntervalMs,
+  stickerPackUrls,
 } = require("./config");
 const { saveMessage, getRecentMessages } = require("./db");
 const {
@@ -23,6 +24,7 @@ const {
   saveStickerToDb,
   loadAllStickersFromDb,
 } = require("./neonStore");
+const { loadStickersFromPackUrls } = require("./stickerPacks");
 const { generateYutaResponse, transcribeAudioBuffer } = require("./ai");
 const { createQrApi } = require("./qrApi");
 const { startKeepAlivePinger } = require("./pinger");
@@ -32,7 +34,7 @@ const COOLDOWN_MS = 3500;
 const lastReplyAt = new Map();
 const botSentMessageIds = new Set();
 const fastHistoryCache = new Map();
-const stickerPool = new Map(); // hashId -> Buffer
+const stickerPool = new Map();
 const recentUsedStickers = [];
 
 let isStarting = false;
@@ -43,7 +45,6 @@ function ensureStickersDir() {
 
 async function hydrateStickers() {
   ensureStickersDir();
-  // Cargar desde disco si hay alguno
   for (const file of fs.readdirSync(stickersDir)) {
     if (!file.endsWith(".webp")) continue;
     const hashId = file.replace(/\.webp$/, "");
@@ -55,7 +56,6 @@ async function hydrateStickers() {
     }
   }
 
-  // Cargar desde Neon para sobrevivir reinicios
   if (databaseUrl) {
     try {
       const rows = await loadAllStickersFromDb();
@@ -68,6 +68,28 @@ async function hydrateStickers() {
     } catch (err) {
       console.warn("No se pudieron cargar stickers de Neon:", err?.message || err);
     }
+  }
+
+  if (Array.isArray(stickerPackUrls) && stickerPackUrls.length > 0) {
+    loadStickersFromPackUrls(stickerPackUrls, 25)
+      .then((packItems) => {
+        let added = 0;
+        for (const item of packItems) {
+          if (!stickerPool.has(item.hashId) && item.buffer?.length > 0) {
+            stickerPool.set(item.hashId, item.buffer);
+            added++;
+            if (databaseUrl) {
+              saveStickerToDb(item.hashId, item.buffer).catch(() => {});
+            }
+          }
+        }
+        if (added > 0) {
+          console.log(
+            `Se añadieron ${added} stickers desde paquetes de Yuta (total: ${stickerPool.size})`
+          );
+        }
+      })
+      .catch(() => {});
   }
 }
 
@@ -431,7 +453,6 @@ async function startYutaBot() {
       const repliedToYuta = isReplyingToYuta(msg, sock, quotedInfo);
       const shouldRespond = calledYuta || repliedToYuta;
 
-      // Solo transcribir audio si le hablan a Yuta o le responden directo
       if (msg.message.audioMessage && shouldRespond) {
         try {
           const audioBuffer = await downloadMediaMessage(
