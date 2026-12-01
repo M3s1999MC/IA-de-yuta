@@ -75,7 +75,7 @@ async function saveMessage({ chatId, senderLabel, isBot = false, content }) {
   saveLocalStore(store);
 }
 
-async function getRecentMessages(chatId, limit = 14) {
+async function getRecentMessages(chatId, limit = 12) {
   try {
     const db = await ensureTables();
     if (db) {
