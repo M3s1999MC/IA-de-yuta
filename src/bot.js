@@ -6,6 +6,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
 } = require("@whiskeysockets/baileys");
 const {
   authDir,
@@ -21,6 +22,7 @@ const {
 const { saveMessage, getRecentMessages } = require("./db");
 const {
   useNeonAuthState,
+  clearNeonAuthSession,
   saveStickerToDb,
   loadAllStickersFromDb,
 } = require("./neonStore");
@@ -38,6 +40,8 @@ const stickerPool = new Map();
 const recentUsedStickers = [];
 
 let isStarting = false;
+let isConnectingSocket = false;
+let reconnectTimer = null;
 
 function ensureStickersDir() {
   fs.mkdirSync(stickersDir, { recursive: true });
@@ -315,6 +319,7 @@ async function startYutaBot() {
 
   let activeSock = null;
   let pendingPhone = cleanPhoneNumber(process.env.PAIR_PHONE || "");
+  let reconnectAttempts = 0;
 
   async function requestCodeForPhone(phoneInput) {
     const phone = cleanPhoneNumber(phoneInput);
@@ -359,182 +364,241 @@ async function startYutaBot() {
     intervalMs: pingIntervalMs,
   });
 
+  function scheduleReconnect(reasonCode) {
+    if (reconnectTimer) return;
+    reconnectAttempts += 1;
+
+    // Si falla 8 veces seguidas con sesión registrada, limpiar sesión corrupta de Neon para pedir QR/código limpio
+    if (reconnectAttempts === 8 && databaseUrl) {
+      console.warn(
+        "Demasiados cierres seguidos; limpiando sesión vieja de Neon para permitir vinculación limpia..."
+      );
+      clearNeonAuthSession("yuta-bot").catch(() => {});
+    }
+
+    const delayMs = Math.min(5000 * 2 ** Math.min(reconnectAttempts - 1, 4), 60000);
+    console.log(
+      `Conexión de WhatsApp cerrada (código: ${reasonCode || "n/a"}, intento ${reconnectAttempts}). Reintentando en ${Math.round(delayMs / 1000)}s...`
+    );
+
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectSocket().catch((err) => {
+        console.error("Error al reconectar socket:", err?.message || err);
+        scheduleReconnect("error");
+      });
+    }, delayMs);
+  }
+
   async function connectSocket() {
-    const { state, saveCreds } = databaseUrl
-      ? await useNeonAuthState("yuta-bot")
-      : await useMultiFileAuthState(authDir);
-    const logger = P({ level: "silent" });
+    if (isConnectingSocket) return;
+    isConnectingSocket = true;
 
-    const sock = makeWASocket({
-      auth: state,
-      logger,
-    });
+    try {
+      const { state, saveCreds } = databaseUrl
+        ? await useNeonAuthState("yuta-bot")
+        : await useMultiFileAuthState(authDir);
+      const logger = P({ level: "silent" });
 
-    activeSock = sock;
-    sock.ev.on("creds.update", saveCreds);
-
-    sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
-      if (qr) {
-        qrApi.setQr(qr);
-        console.log("Nuevo QR listo en la ruta /qr.");
-      }
-
-      if (
-        connection === "connecting" &&
-        !sock.authState.creds.registered &&
-        pendingPhone
-      ) {
-        setTimeout(async () => {
-          try {
-            if (!sock.authState?.creds?.registered && pendingPhone) {
-              const rawCode = await sock.requestPairingCode(pendingPhone);
-              const code8 = formatEightCharCode(rawCode);
-              if (code8) {
-                qrApi.setPairingCode(code8, pendingPhone);
-                console.log(`Código de 8 caracteres para ${pendingPhone}: ${code8}`);
-              }
-            }
-          } catch (err) {
-            console.warn(
-              "No se pudo pedir el código automáticamente:",
-              err?.message || err
-            );
-          }
-        }, 2000);
-      }
-
-      if (connection === "open") {
-        pendingPhone = "";
-        qrApi.setConnected();
-        console.log("Yuta AI Bot conectado a WhatsApp.");
-      } else if (connection === "close") {
-        const code = lastDisconnect?.error?.output?.statusCode;
-        const shouldReconnect = code !== DisconnectReason.loggedOut;
-        console.log(
-          "Conexión de WhatsApp cerrada. Reconectando:",
-          shouldReconnect
-        );
-        if (shouldReconnect) {
-          setTimeout(() => {
-            connectSocket().catch((err) =>
-              console.error("Error al reconectar socket:", err)
-            );
-          }, 3000);
-        }
-      }
-    });
-
-    sock.ev.on("messages.upsert", async ({ messages, type }) => {
-      if (type !== "notify") return;
-
-      const msg = messages[0];
-      if (!msg?.message) return;
-
-      if (msg.key?.fromMe && msg.key?.id && botSentMessageIds.has(msg.key.id)) {
-        return;
-      }
-      if (msg.key?.fromMe) return;
-
-      const chatId = msg.key.remoteJid;
-      if (!chatId || chatId === "status@broadcast") return;
-
-      const isGroup = chatId.endsWith("@g.us");
-      const senderInfo = classifySender(msg, sock);
-
-      if (msg.message.stickerMessage) {
-        saveIncomingSticker(msg, sock, logger).catch(() => {});
-      }
-
-      let text = extractText(msg);
-      if (!text) return;
-
-      const quotedInfo = getQuotedInfo(msg);
-      const calledYuta = saysYuta(text);
-      const repliedToYuta = isReplyingToYuta(msg, sock, quotedInfo);
-      const shouldRespond = calledYuta || repliedToYuta;
-
-      if (msg.message.audioMessage && shouldRespond) {
-        try {
-          const audioBuffer = await downloadMediaMessage(
-            msg,
-            "buffer",
-            {},
-            {
-              logger,
-              reuploadRequest: sock.updateMediaMessage,
-            }
-          );
-          const transcript = await transcribeAudioBuffer(
-            audioBuffer,
-            msg.message.audioMessage.mimetype || "audio/ogg"
-          );
-          if (transcript) {
-            text = `[Audio]: "${transcript}"`;
-          }
-        } catch {
-          // Mantener marcador básico
-        }
-      }
-
-      const userEntry = {
-        chat_id: chatId,
-        sender_label: senderInfo.displayName,
-        is_bot: 0,
-        content: text,
-        created_at: Date.now(),
-      };
-      pushFastHistory(chatId, userEntry);
-      saveMessage({
-        chatId,
-        senderLabel: senderInfo.displayName,
-        isBot: false,
-        content: text,
-      }).catch(() => {});
-
-      if (!shouldRespond) {
-        return;
-      }
-
-      const now = Date.now();
-      if (now - (lastReplyAt.get(chatId) || 0) < COOLDOWN_MS) {
-        return;
-      }
-
+      let version;
       try {
-        sock.sendPresenceUpdate("composing", chatId).catch(() => {});
+        const latest = await fetchLatestBaileysVersion();
+        version = latest?.version;
+      } catch {
+        version = undefined;
+      }
 
-        const history = await getFastHistory(chatId, historyLimit);
-        const availableStickersCount = stickerPool.size;
-        const wantsSummary = isSummaryRequest(text);
-        const wantsStickerExplicitly = isStickerRequest(text);
+      if (activeSock?.ws?.close) {
+        try {
+          activeSock.ws.close();
+        } catch {
+          // Ignorar
+        }
+      }
 
-        const aiResult = await generateYutaResponse({
-          isGroup,
-          senderName: senderInfo.displayName,
-          senderHandle: senderInfo.handle,
-          senderRole: senderInfo.role,
-          quotedText: quotedInfo.quotedText,
-          wantsSummary,
-          wantsStickerExplicitly,
-          history,
-          availableStickersCount,
-        });
+      const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        auth: state,
+        logger,
+        browser: ["YutaBot", "Chrome", "124.0.0"],
+        connectTimeoutMs: 25000,
+        keepAliveIntervalMs: 25000,
+        markOnlineOnConnect: false,
+      });
 
-        sock.sendPresenceUpdate("paused", chatId).catch(() => {});
+      activeSock = sock;
+      sock.ev.on("creds.update", saveCreds);
 
-        if (aiResult.reaction) {
-          sock
-            .sendMessage(chatId, {
-              react: {
-                text: aiResult.reaction,
-                key: msg.key,
-              },
-            })
-            .catch(() => {});
+      sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
+        if (qr) {
+          qrApi.setQr(qr);
+          console.log("Nuevo QR listo en la ruta /qr.");
         }
 
-        if (aiResult.reply) {
-          const formatted = formatMentions(aiResult.reply, senderInfo);
+        if (
+          connection === "connecting" &&
+          !sock.authState.creds.registered &&
+          pendingPhone
+        ) {
+          setTimeout(async () => {
+            try {
+              if (!sock.authState?.creds?.registered && pendingPhone) {
+                const rawCode = await sock.requestPairingCode(pendingPhone);
+                const code8 = formatEightCharCode(rawCode);
+                if (code8) {
+                  qrApi.setPairingCode(code8, pendingPhone);
+                  console.log(`Código de 8 caracteres para ${pendingPhone}: ${code8}`);
+                }
+              }
+            } catch (err) {
+              console.warn(
+                "No se pudo pedir el código automáticamente:",
+                err?.message || err
+              );
+            }
+          }, 2500);
+        }
+
+        if (connection === "open") {
+          isConnectingSocket = false;
+          reconnectAttempts = 0;
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+          pendingPhone = "";
+          qrApi.setConnected();
+          console.log("Yuta AI Bot conectado a WhatsApp.");
+        } else if (connection === "close") {
+          isConnectingSocket = false;
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+
+          if (isLoggedOut) {
+            console.log("Sesión cerrada desde WhatsApp (loggedOut).");
+            if (databaseUrl) {
+              clearNeonAuthSession("yuta-bot").catch(() => {});
+            }
+            return;
+          }
+
+          scheduleReconnect(statusCode);
+        }
+      });
+
+      sock.ev.on("messages.upsert", async ({ messages, type }) => {
+        if (type !== "notify") return;
+
+        const msg = messages[0];
+        if (!msg?.message) return;
+
+        if (msg.key?.fromMe && msg.key?.id && botSentMessageIds.has(msg.key.id)) {
+          return;
+        }
+        if (msg.key?.fromMe) return;
+
+        const chatId = msg.key.remoteJid;
+        if (!chatId || chatId === "status@broadcast") return;
+
+        const isGroup = chatId.endsWith("@g.us");
+        const senderInfo = classifySender(msg, sock);
+
+        if (msg.message.stickerMessage) {
+          saveIncomingSticker(msg, sock, logger).catch(() => {});
+        }
+
+        let text = extractText(msg);
+        if (!text) return;
+
+        const quotedInfo = getQuotedInfo(msg);
+        const calledYuta = saysYuta(text);
+        const repliedToYuta = isReplyingToYuta(msg, sock, quotedInfo);
+        const shouldRespond = calledYuta || repliedToYuta;
+
+        if (msg.message.audioMessage && shouldRespond) {
+          try {
+            const audioBuffer = await downloadMediaMessage(
+              msg,
+              "buffer",
+              {},
+              {
+                logger,
+                reuploadRequest: sock.updateMediaMessage,
+              }
+            );
+            const transcript = await transcribeAudioBuffer(
+              audioBuffer,
+              msg.message.audioMessage.mimetype || "audio/ogg"
+            );
+            if (transcript) {
+              text = `[Audio]: "${transcript}"`;
+            }
+          } catch {
+            // Mantener marcador básico
+          }
+        }
+
+        const userEntry = {
+          chat_id: chatId,
+          sender_label: senderInfo.displayName,
+          is_bot: 0,
+          content: text,
+          created_at: Date.now(),
+        };
+        pushFastHistory(chatId, userEntry);
+        saveMessage({
+          chatId,
+          senderLabel: senderInfo.displayName,
+          isBot: false,
+          content: text,
+        }).catch(() => {});
+
+        if (!shouldRespond) {
+          return;
+        }
+
+        const now = Date.now();
+        if (now - (lastReplyAt.get(chatId) || 0) < COOLDOWN_MS) {
+          return;
+        }
+
+        try {
+          sock.sendPresenceUpdate("composing", chatId).catch(() => {});
+
+          const history = await getFastHistory(chatId, historyLimit);
+          const availableStickersCount = stickerPool.size;
+          const wantsSummary = isSummaryRequest(text);
+          const wantsStickerExplicitly = isStickerRequest(text);
+
+          const aiResult = await generateYutaResponse({
+            isGroup,
+            senderName: senderInfo.displayName,
+            senderHandle: senderInfo.handle,
+            senderRole: senderInfo.role,
+            quotedText: quotedInfo.quotedText,
+            wantsSummary,
+            wantsStickerExplicitly,
+            history,
+            availableStickersCount,
+          });
+
+          sock.sendPresenceUpdate("paused", chatId).catch(() => {});
+
+          if (aiResult.reaction) {
+            sock
+              .sendMessage(chatId, {
+                react: {
+                  text: aiResult.reaction,
+                  key: msg.key,
+                },
+              })
+              .catch(() => {});
+          }
+
+          const cleanReply =
+            String(aiResult.reply || "").trim() ||
+            "Eh... aquí estoy, te escucho. 😅";
+          const formatted = formatMentions(cleanReply, senderInfo);
           lastReplyAt.set(chatId, Date.now());
 
           pushFastHistory(chatId, {
@@ -560,27 +624,29 @@ async function startYutaBot() {
             { quoted: msg }
           );
           trackBotSentMessage(sent?.key);
-        }
 
-        const shouldSendSticker =
-          availableStickersCount > 0 &&
-          (aiResult.sendSticker ||
-            wantsStickerExplicitly ||
-            Math.random() < 0.35);
+          const shouldSendSticker =
+            availableStickersCount > 0 &&
+            (Boolean(aiResult.sendSticker) || wantsStickerExplicitly);
 
-        if (shouldSendSticker) {
-          const stickerBuf = pickRandomStickerBuffer();
-          if (stickerBuf) {
-            const sentSticker = await sock.sendMessage(chatId, {
-              sticker: stickerBuf,
-            });
-            trackBotSentMessage(sentSticker?.key);
+          if (shouldSendSticker) {
+            const stickerBuf = pickRandomStickerBuffer();
+            if (stickerBuf) {
+              const sentSticker = await sock.sendMessage(chatId, {
+                sticker: stickerBuf,
+              });
+              trackBotSentMessage(sentSticker?.key);
+            }
           }
+        } catch (err) {
+          console.error("Error procesando mensaje en", chatId, err);
         }
-      } catch (err) {
-        console.error("Error procesando mensaje en", chatId, err);
-      }
-    });
+      });
+    } catch (err) {
+      isConnectingSocket = false;
+      console.error("Error creando socket de WhatsApp:", err?.message || err);
+      scheduleReconnect("init_error");
+    }
   }
 
   await connectSocket();
