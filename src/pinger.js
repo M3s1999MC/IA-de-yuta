@@ -1,42 +1,36 @@
-function startKeepAlivePinger({ baseUrl, intervalMs = 5 * 60 * 1000 }) {
-  if (!baseUrl) return null;
+import config from './config.js';
 
-  const cleanBase = String(baseUrl).replace(/\/+$/, "");
-  const healthUrl = `${cleanBase}/health`;
+const log = (...a) => console.log('[pinger]', ...a);
 
-  const pingOnce = async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
+/** Hace ping a /health cada 5 minutos para que Render no duerma el servicio. */
+export function startPinger() {
+  const base = config.renderExternalUrl || `http://127.0.0.1:${config.port}`;
+  const url = `${base}/health`;
+  let failures = 0;
 
+  const tick = async () => {
     try {
-      const res = await fetch(healthUrl, {
-        method: "GET",
-        cache: "no-store",
-        signal: controller.signal,
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(15_000),
+        headers: { 'user-agent': 'meliodas-pinger/2.0' },
       });
-      if (!res.ok) {
-        console.warn(`Keep-alive ping respondió con estado ${res.status}`);
-      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (failures > 0) log('recuperado tras', failures, 'fallo(s)');
+      failures = 0;
     } catch (err) {
-      console.warn("Keep-alive ping falló:", err?.message || err);
-    } finally {
-      clearTimeout(timeout);
+      failures++;
+      log(`ping falló (${failures}): ${err.message}`);
     }
   };
 
-  const initialTimer = setTimeout(() => {
-    pingOnce();
-  }, 30000);
+  const first = setTimeout(tick, 60_000);
+  const interval = setInterval(tick, config.pingIntervalMs);
+  first.unref?.();
+  interval.unref?.();
+  log(`activo: ${url} cada ${Math.round(config.pingIntervalMs / 60_000)} min`);
 
-  const timer = setInterval(pingOnce, intervalMs);
-  if (typeof timer.unref === "function") timer.unref();
-  if (typeof initialTimer.unref === "function") initialTimer.unref();
-
-  console.log(
-    `Pinger activo hacia ${healthUrl} cada ${Math.round(intervalMs / 1000)}s.`
-  );
-
-  return timer;
+  return () => {
+    clearTimeout(first);
+    clearInterval(interval);
+  };
 }
-
-module.exports = { startKeepAlivePinger };
