@@ -1,19 +1,24 @@
 {
-  "name": "yuta-ai-bot",
-  "version": "1.0.0",
+  "name": "ia-de-meliodas",
+  "version": "2.0.0",
+  "description": "Bot de WhatsApp (Meliodas) con Baileys, Gemini y persistencia en Neon PostgreSQL",
   "private": true,
-  "engines": {
-    "node": ">=20.0.0"
-  },
+  "type": "module",
+  "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
-    "@google/genai": "^1.0.0",
-    "@whiskeysockets/baileys": "^6.7.0",
+    "@google/genai": "^1.30.0",
+    "@whiskeysockets/baileys": "^6.7.18",
     "dotenv": "^16.4.5",
-    "express": "^4.21.0",
-    "pg": "^8.13.0",
-    "pino": "^9.0.0"
+    "express": "^4.21.2",
+    "pg": "^8.13.1",
+    "pino": "^9.5.0",
+    "qrcode": "^1.5.4"
   }
 }
