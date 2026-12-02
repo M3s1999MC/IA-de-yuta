@@ -1,195 +1,271 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="es">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Yuta AI — Vincular WhatsApp</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Meliodas · Vincular WhatsApp</title>
   <style>
+    :root {
+      --bg: #f6f4f1; --card: #ffffff; --text: #1d1b19; --muted: #6b655e;
+      --border: #e3ded8; --accent: #c0392b; --accent-text: #ffffff;
+      --ok: #1e8e4e; --warn: #b7791f; --err: #c0392b; --code-bg: #f1ece6;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #151413; --card: #1f1d1b; --text: #f0ece7; --muted: #a39b92;
+        --border: #34302c; --accent: #e5604f; --accent-text: #151413;
+        --ok: #4cc47f; --warn: #e0a84a; --err: #ef7667; --code-bg: #2a2724;
+      }
+    }
+    * { box-sizing: border-box; }
     body {
-      font-family: system-ui, sans-serif;
-      background: #0f1117;
-      color: #f3f4f6;
-      display: flex;
-      min-height: 100vh;
-      align-items: center;
-      justify-content: center;
-      margin: 0;
-      padding: 20px;
+      margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      display: flex; justify-content: center; padding: 24px 16px;
     }
-    .card {
-      background: #181b24;
-      border: 1px solid #2a2f3d;
-      border-radius: 16px;
-      padding: 28px;
-      max-width: 400px;
-      width: 100%;
-      text-align: center;
-    }
-    .code-box {
-      background: #10131a;
-      border: 1px solid #3b82f6;
-      border-radius: 12px;
-      padding: 16px;
-      margin: 16px 0;
-      font-size: 28px;
-      font-weight: 700;
-      letter-spacing: 6px;
-      color: #60a5fa;
-      user-select: all;
-    }
-    .pair-form {
-      display: flex;
-      gap: 8px;
-      margin-top: 14px;
-    }
+    main { width: 100%; max-width: 520px; display: grid; gap: 16px; align-content: start; }
+    h1 { font-size: 1.4rem; margin: 0; }
+    h2 { font-size: 1rem; margin: 0 0 8px; }
+    p { margin: 0; }
+    .muted { color: var(--muted); font-size: .9rem; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .row > * { flex: 1 1 auto; }
     input {
-      flex: 1;
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid #374151;
-      background: #0f1117;
-      color: #f3f4f6;
-      font-size: 14px;
+      width: 100%; padding: 11px 12px; border-radius: 10px; font: inherit;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
     }
     button {
-      padding: 10px 14px;
-      border-radius: 10px;
-      border: 0;
-      background: #2563eb;
-      color: #fff;
-      font-weight: 600;
-      cursor: pointer;
+      padding: 11px 14px; border-radius: 10px; font: inherit; font-weight: 600; cursor: pointer;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
     }
-    button:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
+    button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+    button.danger { color: var(--err); border-color: var(--err); }
+    button:disabled { opacity: .55; cursor: wait; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: .85rem; font-weight: 600; border: 1px solid currentColor; }
+    .ok { color: var(--ok); } .warn { color: var(--warn); } .err { color: var(--err); }
+    #qrBox { display: grid; place-items: center; min-height: 200px; }
+    #qrBox img { width: 100%; max-width: 300px; border-radius: 10px; background: #fff; padding: 8px; }
+    #code {
+      font: 700 2rem/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em;
+      text-align: center; padding: 14px; border-radius: 10px; background: var(--code-bg); user-select: all;
     }
-    button:hover:not(:disabled) {
-      background: #1d4ed8;
-    }
-    .muted {
-      color: #9ca3af;
-      font-size: 13px;
-    }
+    ol { margin: 8px 0 0; padding-left: 20px; }
+    #msg { min-height: 1.4em; font-size: .92rem; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h2>Yuta AI Bot</h2>
-    <p id="status" class="muted">Escribe tu número con código de país para pedir el código de 8 caracteres.</p>
+<main>
+  <header>
+    <h1>⚔️ Meliodas · Vincular WhatsApp</h1>
+    <p class="muted">Estado de la conexión, QR y código de emparejamiento.</p>
+  </header>
 
-    <div id="code-box" class="code-box" style="display:none;"></div>
+  <section class="card" id="tokenCard">
+    <h2>Token de acceso</h2>
+    <div class="row">
+      <input id="token" type="password" placeholder="QR_TOKEN" autocomplete="off">
+      <button id="saveToken" style="flex: 0 0 auto">Entrar</button>
+    </div>
+  </section>
 
-    <form id="pair-form" class="pair-form">
-      <input
-        id="phone-input"
-        type="text"
-        placeholder="Ej. 573001234567"
-        required
-      />
-      <button id="submit-btn" type="submit">Generar código</button>
-    </form>
+  <section class="card">
+    <div class="row" style="align-items:center; justify-content:space-between">
+      <span id="stateBadge" class="badge muted">Cargando…</span>
+      <span id="stateInfo" class="muted"></span>
+    </div>
+    <p id="detail" class="muted" style="margin-top:8px"></p>
+  </section>
 
-    <p class="muted" style="margin-top:16px;">
-      WhatsApp &rarr; Dispositivos vinculados &rarr; Vincular con número de teléfono
+  <section class="card" id="qrCard">
+    <h2>Opción 1 · Código QR</h2>
+    <div id="qrBox"><p class="muted">Esperando QR…</p></div>
+    <p class="muted" style="margin-top:8px">WhatsApp → Dispositivos vinculados → Vincular dispositivo → escanea el QR.</p>
+  </section>
+
+  <section class="card" id="pairCard">
+    <h2>Opción 2 · Código de 8 caracteres</h2>
+    <div class="row">
+      <input id="phone" inputmode="numeric" placeholder="573001234567 (con código de país, sin +)">
+      <button id="pairBtn" class="primary" style="flex: 0 0 auto">Generar código</button>
+    </div>
+    <div id="codeBox" class="hidden" style="margin-top:12px">
+      <div id="code">----</div>
+      <p class="muted" id="codeAge" style="text-align:center; margin-top:6px"></p>
+    </div>
+    <ol class="muted">
+      <li>Escribe el número del teléfono que vas a vincular (el mismo de WhatsApp).</li>
+      <li>En WhatsApp: Dispositivos vinculados → Vincular dispositivo → <em>Vincular con el número de teléfono</em>.</li>
+      <li>Introduce el código enseguida y no pidas otro mientras lo usas.</li>
+    </ol>
+  </section>
+
+  <section class="card">
+    <h2>Mantenimiento</h2>
+    <div class="row">
+      <button id="restartBtn">Reiniciar conexión</button>
+      <button id="resetBtn" class="danger">Limpiar sesión</button>
+    </div>
+    <p class="muted" style="margin-top:8px">
+      «Limpiar sesión» borra las credenciales guardadas en Neon. Úsalo si la sesión quedó inválida o WhatsApp no acepta el vínculo.
     </p>
-  </div>
+  </section>
 
-  <script>
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get("token") || "";
-    const apiUrl = `/api/qr${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  <p id="msg" role="status"></p>
+</main>
 
-    let isRequesting = false;
-    let customErrorMessage = "";
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  let token = params.get('token') || sessionStorage.getItem('qrToken') || '';
+  let busy = false;
+  let timer = null;
 
-    document.getElementById("pair-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      if (isRequesting) return;
+  const STATES = {
+    idle: ['En espera', 'warn', 'Sin dispositivo vinculado. Pulsa «Reiniciar conexión» para generar un QR.'],
+    connecting: ['Conectando…', 'warn', 'Abriendo conexión con WhatsApp.'],
+    'waiting-auth': ['Esperando vinculación', 'warn', 'Escanea el QR o genera un código de emparejamiento.'],
+    open: ['Conectado', 'ok', 'El bot está activo y respondiendo.'],
+    reconnecting: ['Reconectando…', 'warn', ''],
+    closed: ['Desconectado', 'err', ''],
+    replaced: ['Sesión reemplazada', 'err', 'Se abrió la sesión en otro lugar. Reinicia la conexión o limpia la sesión.'],
+    forbidden: ['Cuenta restringida', 'err', 'WhatsApp rechazó la cuenta. No se reconectará automáticamente.'],
+    stopped: ['Detenido', 'err', 'El servicio se está apagando.'],
+  };
 
-      const phone = document.getElementById("phone-input").value.trim();
-      const statusEl = document.getElementById("status");
-      const btnEl = document.getElementById("submit-btn");
+  function say(text, cls) {
+    const el = $('msg');
+    el.textContent = text || '';
+    el.className = cls || 'muted';
+  }
 
-      isRequesting = true;
-      customErrorMessage = "";
-      btnEl.disabled = true;
-      statusEl.textContent = "Solicitando código de 8 caracteres a WhatsApp...";
-
-      try {
-        const res = await fetch("/api/pair-code", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ phone, token }),
-        });
-
-        const rawText = await res.text();
-        let data = {};
-        try {
-          data = JSON.parse(rawText);
-        } catch {
-          data = { error: `Respuesta inesperada del servidor (${res.status}).` };
-        }
-
-        if (!res.ok) {
-          customErrorMessage = data.error || `Error ${res.status} al generar código.`;
-          statusEl.textContent = customErrorMessage;
-          return;
-        }
-
-        customErrorMessage = "";
-        await refreshStatus();
-      } catch (err) {
-        customErrorMessage = `Sin conexión con el servidor: ${err?.message || "red"}`;
-        statusEl.textContent = customErrorMessage;
-      } finally {
-        isRequesting = false;
-        btnEl.disabled = false;
-      }
+  async function api(path, options = {}) {
+    const res = await fetch(path, {
+      ...options,
+      headers: { 'Content-Type': 'application/json', 'x-qr-token': token, ...(options.headers || {}) },
     });
+    let data = null;
+    try { data = await res.json(); } catch { /* sin cuerpo */ }
+    if (!res.ok || (data && data.ok === false)) {
+      const err = new Error((data && data.error) || `Error ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
 
-    async function refreshStatus() {
-      if (isRequesting) return;
+  function render(s) {
+    const [label, cls, detail] = STATES[s.state] || [s.state, 'warn', ''];
+    const badge = $('stateBadge');
+    badge.textContent = label;
+    badge.className = 'badge ' + cls;
 
-      const statusEl = document.getElementById("status");
-      const codeBoxEl = document.getElementById("code-box");
+    let extra = detail;
+    if (s.state === 'open' && s.me) extra = `Conectado como +${s.me.split('@')[0].split(':')[0]}. ${detail}`;
+    if (s.lastDisconnect && s.state !== 'open') {
+      extra += ` Último cierre: ${s.lastDisconnect.code ?? '?'} (${s.lastDisconnect.reason}).`;
+    }
+    $('detail').textContent = extra.trim();
+    $('stateInfo').textContent = s.nextRetryInSec != null ? `Reintento en ${s.nextRetryInSec}s` : '';
 
-      try {
-        const res = await fetch(apiUrl, { cache: "no-store" });
-        if (res.status === 401) {
-          codeBoxEl.style.display = "none";
-          statusEl.textContent = "Falta o es incorrecto el token en la URL (?token=...).";
-          return;
-        }
+    const connected = s.state === 'open';
+    $('qrCard').classList.toggle('hidden', connected);
+    $('pairCard').classList.toggle('hidden', connected);
 
-        const data = await res.json();
-
-        if (data.connected) {
-          customErrorMessage = "";
-          codeBoxEl.style.display = "none";
-          statusEl.textContent = "Conectado a WhatsApp. Ya puedes cerrar esta página.";
-          return;
-        }
-
-        if (data.pairingCode) {
-          customErrorMessage = "";
-          codeBoxEl.style.display = "block";
-          codeBoxEl.textContent = data.pairingCode;
-          statusEl.textContent = `Ingresa este código de 8 caracteres en WhatsApp (${data.phone || "número"}):`;
-        } else {
-          codeBoxEl.style.display = "none";
-          if (customErrorMessage) {
-            statusEl.textContent = customErrorMessage;
-          }
-        }
-      } catch {
-        codeBoxEl.style.display = "none";
-        statusEl.textContent = customErrorMessage || "No se pudo conectar con el servidor del bot.";
-      }
+    const box = $('qrBox');
+    if (s.qr) {
+      let img = box.querySelector('img');
+      if (!img) { box.innerHTML = ''; img = document.createElement('img'); img.alt = 'Código QR de WhatsApp'; box.appendChild(img); }
+      if (img.src !== s.qr) img.src = s.qr;
+    } else if (!box.querySelector('img') || !s.qr) {
+      box.innerHTML = '<p class="muted">' + (connected ? '' : 'Esperando QR…') + '</p>';
     }
 
-    refreshStatus();
-    setInterval(refreshStatus, 3000);
-  </script>
+    if (s.pairCode) {
+      $('codeBox').classList.remove('hidden');
+      $('code').textContent = s.pairCode;
+      $('codeAge').textContent = `Generado hace ${s.pairCodeAgeSec ?? 0}s · si falla, genera uno nuevo.`;
+    } else if (!busy) {
+      $('codeBox').classList.add('hidden');
+    }
+
+    if (s.defaultPhoneConfigured && !$('phone').value) $('phone').placeholder = 'Usa PAIR_PHONE si lo dejas vacío';
+  }
+
+  async function refresh() {
+    try {
+      const s = await api('/api/status');
+      $('tokenCard').classList.add('hidden');
+      render(s);
+    } catch (err) {
+      if (err.status === 401) {
+        $('tokenCard').classList.remove('hidden');
+        $('stateBadge').textContent = 'Acceso requerido';
+        $('stateBadge').className = 'badge err';
+        $('detail').textContent = token ? 'Token incorrecto.' : 'Introduce el token para continuar.';
+      } else {
+        $('stateBadge').textContent = 'Sin respuesta';
+        $('stateBadge').className = 'badge err';
+        $('detail').textContent = 'No se pudo contactar con el servidor: ' + err.message;
+      }
+    }
+  }
+
+  function loop() {
+    clearTimeout(timer);
+    refresh().finally(() => { timer = setTimeout(loop, document.hidden ? 8000 : 3000); });
+  }
+
+  async function run(button, task) {
+    if (busy) return;
+    busy = true;
+    button.disabled = true;
+    try { await task(); } finally { busy = false; button.disabled = false; }
+  }
+
+  $('saveToken').addEventListener('click', () => {
+    token = $('token').value.trim();
+    sessionStorage.setItem('qrToken', token);
+    loop();
+  });
+
+  $('pairBtn').addEventListener('click', () => run($('pairBtn'), async () => {
+    const phone = $('phone').value.trim();
+    say('Pidiendo el código a WhatsApp… puede tardar unos segundos.', 'muted');
+    try {
+      const data = await api('/api/pair-code', { method: 'POST', body: JSON.stringify({ phone }) });
+      $('codeBox').classList.remove('hidden');
+      $('code').textContent = data.code;
+      say(`Código generado para +${data.phone}. Introdúcelo ahora en WhatsApp.`, 'ok');
+    } catch (err) {
+      say(err.message, 'err');
+    }
+    refresh();
+  }));
+
+  $('restartBtn').addEventListener('click', () => run($('restartBtn'), async () => {
+    say('Reiniciando la conexión…', 'muted');
+    try { const d = await api('/api/restart', { method: 'POST' }); say(d.message, 'ok'); }
+    catch (err) { say(err.message, 'err'); }
+    refresh();
+  }));
+
+  $('resetBtn').addEventListener('click', () => run($('resetBtn'), async () => {
+    if (!confirm('Esto borra la sesión de WhatsApp guardada en Neon y tendrás que vincular de nuevo. ¿Continuar?')) return;
+    say('Limpiando la sesión…', 'muted');
+    try { const d = await api('/api/reset-session', { method: 'POST' }); say(d.message, 'ok'); }
+    catch (err) { say(err.message, 'err'); }
+    refresh();
+  }));
+
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loop(); });
+
+  if (token) { sessionStorage.setItem('qrToken', token); $('token').value = token; }
+  if (params.has('token')) history.replaceState(null, '', location.pathname); // oculta el token de la barra de direcciones
+  loop();
+})();
+</script>
 </body>
 </html>
