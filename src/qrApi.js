@@ -12,6 +12,13 @@ function createQrApi({ port = 3000, token = "", onRequestPairingCode = null }) {
 
   app.use(express.json());
 
+  app.use((err, req, res, next) => {
+    if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
+      return res.status(400).json({ error: "JSON inválido en la petición." });
+    }
+    next(err);
+  });
+
   function checkToken(req, res, next) {
     const providedToken =
       req.headers["x-qr-token"] || req.query.token || req.body?.token || "";
@@ -52,11 +59,15 @@ function createQrApi({ port = 3000, token = "", onRequestPairingCode = null }) {
         .json({ error: "Vinculación por código no disponible." });
     }
 
-    const phone = String(req.body?.phone || "").trim();
+    const rawPhone = String(req.body?.phone || "").trim();
+    const cleanPhone = rawPhone.replace(/\D/g, "");
+
+    pairingCode = null;
+    pairedPhone = null;
 
     try {
       const code = await Promise.race([
-        onRequestPairingCode(phone),
+        onRequestPairingCode(cleanPhone),
         new Promise((_, reject) =>
           setTimeout(
             () =>
@@ -73,7 +84,7 @@ function createQrApi({ port = 3000, token = "", onRequestPairingCode = null }) {
       return res.json({
         ok: true,
         pairingCode: code,
-        phone,
+        phone: cleanPhone,
       });
     } catch (err) {
       console.error("Error en /api/pair-code:", err);
@@ -94,7 +105,7 @@ function createQrApi({ port = 3000, token = "", onRequestPairingCode = null }) {
     },
     setPairingCode(code, phone = "") {
       pairingCode = code;
-      pairedPhone = phone;
+      pairedPhone = String(phone || "").replace(/\D/g, "");
       isConnected = false;
     },
     setConnected() {
