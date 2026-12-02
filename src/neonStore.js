@@ -1,195 +1,111 @@
-const { Pool } = require("pg");
-const { initAuthCreds, BufferJSON } = require("@whiskeysockets/baileys");
-const { databaseUrl } = require("./config");
+import { BufferJSON, initAuthCreds, proto } from '@whiskeysockets/baileys';
+import { query, withTransaction } from './db.js';
 
-let pool = null;
-let initializedPromise = null;
+const log = (...a) => console.log('[auth]', ...a);
 
-function getPool() {
-  if (!databaseUrl) return null;
-  if (!pool) {
-    pool = new Pool({
-      connectionString: databaseUrl,
-      ssl: { rejectUnauthorized: false },
-    });
-  }
-  return pool;
+/** ¿Las credenciales corresponden a un dispositivo ya vinculado? */
+export function isRegisteredCreds(creds) {
+  return !!(creds && (creds.registered || creds.me?.id));
 }
 
-async function ensureTables() {
-  const db = getPool();
-  if (!db) return null;
-
-  if (!initializedPromise) {
-    initializedPromise = (async () => {
-      await db.query(`
-        CREATE TABLE IF NOT EXISTS whatsapp_auth (
-          id TEXT PRIMARY KEY,
-          value_json TEXT NOT NULL,
-          updated_at BIGINT NOT NULL
-        );
-      `);
-
-      await db.query(`
-        CREATE TABLE IF NOT EXISTS chat_messages (
-          id BIGSERIAL PRIMARY KEY,
-          chat_id TEXT NOT NULL,
-          sender_label TEXT NOT NULL,
-          is_bot SMALLINT NOT NULL DEFAULT 0,
-          content TEXT NOT NULL,
-          created_at BIGINT NOT NULL
-        );
-      `);
-
-      await db.query(`
-        CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_created
-        ON chat_messages (chat_id, created_at DESC);
-      `);
-
-      await db.query(`
-        CREATE TABLE IF NOT EXISTS chat_stickers (
-          hash_id TEXT PRIMARY KEY,
-          webp_base64 TEXT NOT NULL,
-          created_at BIGINT NOT NULL
-        );
-      `);
-    })().catch((err) => {
-      initializedPromise = null;
-      throw err;
-    });
-  }
-
-  await initializedPromise;
-  return db;
-}
-
-async function clearNeonAuthSession(sessionId = "yuta-bot") {
-  const db = await ensureTables();
-  if (!db) return;
-  await db.query("DELETE FROM whatsapp_auth WHERE id LIKE $1", [
-    `${sessionId}:%`,
-  ]);
-}
-
-function serialize(obj) {
-  return JSON.stringify(obj, BufferJSON.replacer);
-}
-
-function deserialize(raw) {
-  if (!raw) return null;
-  return JSON.parse(raw, BufferJSON.reviver);
-}
-
-async function useNeonAuthState(sessionId = "yuta-bot") {
-  const db = await ensureTables();
-  if (!db) {
-    throw new Error("DATABASE_URL de Neon no está configurada.");
-  }
-
-  const readData = async (key) => {
-    const id = `${sessionId}:${key}`;
-    const res = await db.query(
-      "SELECT value_json FROM whatsapp_auth WHERE id = $1",
-      [id]
-    );
-    if (res.rowCount === 0) return null;
-    return deserialize(res.rows[0].value_json);
+/**
+ * Estado de autenticación de Baileys guardado en la tabla whatsapp_auth (Neon).
+ * Equivalente a useMultiFileAuthState, pero persistente en PostgreSQL.
+ */
+export async function useNeonAuthState() {
+  const readOne = async (key) => {
+    const { rows } = await query('SELECT value FROM whatsapp_auth WHERE key = $1', [key]);
+    if (!rows[0]) return null;
+    return JSON.parse(rows[0].value, BufferJSON.reviver);
   };
 
-  const writeData = async (key, value) => {
-    const id = `${sessionId}:${key}`;
-    if (value === null || value === undefined) {
-      await db.query("DELETE FROM whatsapp_auth WHERE id = $1", [id]);
-      return;
-    }
-    await db.query(
-      `
-      INSERT INTO whatsapp_auth (id, value_json, updated_at)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (id) DO UPDATE SET
-        value_json = EXCLUDED.value_json,
-        updated_at = EXCLUDED.updated_at
-      `,
-      [id, serialize(value), Date.now()]
-    );
+  let creds = null;
+  try {
+    creds = await readOne('creds');
+  } catch (err) {
+    // JSON corrupto o error de lectura: se descarta para evitar bucles con una sesión rota.
+    log('credenciales ilegibles, se reinician:', err.message);
+    await clearAuthState();
+  }
+  if (!creds) creds = initAuthCreds();
+
+  // Escrituras de credenciales en serie para evitar condiciones de carrera.
+  let saveChain = Promise.resolve();
+  const saveCreds = () => {
+    saveChain = saveChain
+      .catch(() => {})
+      .then(() =>
+        query(
+          `INSERT INTO whatsapp_auth (key, value) VALUES ('creds', $1)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+          [JSON.stringify(creds, BufferJSON.replacer)],
+        ),
+      );
+    return saveChain;
   };
 
-  const creds = (await readData("creds")) || initAuthCreds();
-
-  return {
-    state: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const result = {};
-          await Promise.all(
-            ids.map(async (id) => {
-              const data = await readData(`${type}-${id}`);
-              if (data !== null && data !== undefined) {
-                result[id] = data;
-              }
-            })
-          );
-          return result;
-        },
-        set: async (data) => {
-          const tasks = [];
-          for (const category of Object.keys(data || {})) {
-            for (const id of Object.keys(data[category] || {})) {
-              const value = data[category][id];
-              tasks.push(writeData(`${category}-${id}`, value));
-            }
+  const keys = {
+    get: async (type, ids) => {
+      const data = {};
+      if (!ids?.length) return data;
+      const names = ids.map((id) => `${type}-${id}`);
+      const { rows } = await query('SELECT key, value FROM whatsapp_auth WHERE key = ANY($1::text[])', [names]);
+      const map = new Map(rows.map((r) => [r.key, r.value]));
+      for (const id of ids) {
+        const raw = map.get(`${type}-${id}`);
+        if (!raw) continue;
+        try {
+          let value = JSON.parse(raw, BufferJSON.reviver);
+          if (type === 'app-state-sync-key' && value) {
+            value = proto.Message.AppStateSyncKeyData.fromObject(value);
           }
-          await Promise.all(tasks);
-        },
-      },
+          data[id] = value;
+        } catch (err) {
+          log(`clave ${type}-${id} ilegible:`, err.message);
+        }
+      }
+      return data;
     },
-    saveCreds: async () => {
-      await writeData("creds", creds);
+
+    set: async (data) => {
+      const upsertKeys = [];
+      const upsertValues = [];
+      const deleteKeys = [];
+      for (const category of Object.keys(data)) {
+        for (const id of Object.keys(data[category])) {
+          const value = data[category][id];
+          const name = `${category}-${id}`;
+          if (value) {
+            upsertKeys.push(name);
+            upsertValues.push(JSON.stringify(value, BufferJSON.replacer));
+          } else {
+            deleteKeys.push(name);
+          }
+        }
+      }
+      if (!upsertKeys.length && !deleteKeys.length) return;
+      await withTransaction(async (client) => {
+        if (upsertKeys.length) {
+          await client.query(
+            `INSERT INTO whatsapp_auth (key, value)
+             SELECT * FROM unnest($1::text[], $2::text[])
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+            [upsertKeys, upsertValues],
+          );
+        }
+        if (deleteKeys.length) {
+          await client.query('DELETE FROM whatsapp_auth WHERE key = ANY($1::text[])', [deleteKeys]);
+        }
+      });
     },
   };
+
+  return { state: { creds, keys }, saveCreds };
 }
 
-async function saveStickerToDb(hashId, buffer) {
-  const db = await ensureTables();
-  if (!db || !hashId || !buffer) return false;
-
-  await db.query(
-    `
-    INSERT INTO chat_stickers (hash_id, webp_base64, created_at)
-    VALUES ($1, $2, $3)
-    ON CONFLICT (hash_id) DO NOTHING
-    `,
-    [hashId, buffer.toString("base64"), Date.now()]
-  );
-
-  await db.query(`
-    DELETE FROM chat_stickers
-    WHERE hash_id NOT IN (
-      SELECT hash_id FROM chat_stickers ORDER BY created_at DESC LIMIT 40
-    )
-  `);
-
-  return true;
+/** Borra toda la sesión guardada (útil cuando está inválida o corrupta). */
+export async function clearAuthState() {
+  const res = await query('DELETE FROM whatsapp_auth');
+  log(`sesión eliminada de Neon (${res.rowCount ?? 0} filas)`);
+  return res.rowCount ?? 0;
 }
-
-async function loadAllStickersFromDb() {
-  const db = await ensureTables();
-  if (!db) return [];
-
-  const res = await db.query(
-    "SELECT hash_id, webp_base64 FROM chat_stickers ORDER BY created_at DESC LIMIT 40"
-  );
-  return res.rows.map((r) => ({
-    hashId: r.hash_id,
-    buffer: Buffer.from(r.webp_base64, "base64"),
-  }));
-}
-
-module.exports = {
-  ensureTables,
-  clearNeonAuthSession,
-  useNeonAuthState,
-  saveStickerToDb,
-  loadAllStickersFromDb,
-};
