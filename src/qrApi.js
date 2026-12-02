@@ -1,120 +1,107 @@
-const path = require("path");
-const express = require("express");
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import config from './config.js';
+import * as bot from './bot.js';
+import { aiStatus } from './ai.js';
+import { stickerStats } from './stickerPacks.js';
 
-function createQrApi({ port = 3000, token = "", onRequestPairingCode = null }) {
+const log = (...a) => console.log('[api]', ...a);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.join(__dirname, '..', 'public');
+
+function tokenOk(req) {
+  if (!config.qrToken) return true;
+  const given = String(req.get('x-qr-token') || req.query.token || '');
+  const a = Buffer.from(given);
+  const b = Buffer.from(config.qrToken);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function requireToken(req, res, next) {
+  if (tokenOk(req)) return next();
+  return res.status(401).json({ ok: false, error: 'Token inválido o ausente.' });
+}
+
+function sendError(res, err) {
+  const code = err?.httpStatus || 500;
+  if (code >= 500) log('error:', err?.message);
+  return res.status(code).json({ ok: false, error: err?.message || 'Error interno' });
+}
+
+export function createApp() {
   const app = express();
-  let latestQr = null;
-  let pairingCode = null;
-  let pairedPhone = null;
-  let isConnected = false;
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '10kb' }));
 
-  const htmlFile = path.resolve("public/qr.html");
+  if (!config.qrToken) log('aviso: QR_TOKEN no está definido, la interfaz /qr queda abierta');
 
-  app.use(express.json());
-
-  app.use((err, req, res, next) => {
-    if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
-      return res.status(400).json({ error: "JSON inválido en la petición." });
-    }
-    next(err);
+  // Siempre 200 mientras el proceso viva: así Render no reinicia el servicio si WhatsApp está desconectado.
+  app.get('/health', (_req, res) => {
+    const st = bot.getPublicStatus();
+    res.json({ ok: true, whatsapp: st.state, registered: st.registered, uptimeSec: st.uptimeSec });
   });
 
-  function checkToken(req, res, next) {
-    const providedToken =
-      req.headers["x-qr-token"] || req.query.token || req.body?.token || "";
-    if (token && providedToken !== token) {
-      return res.status(401).json({ error: "No autorizado" });
-    }
-    next();
-  }
+  app.get('/', (_req, res) => res.redirect('/qr'));
 
-  app.get("/", (req, res) => {
-    const query = req.query.token
-      ? `?token=${encodeURIComponent(req.query.token)}`
-      : "";
-    res.redirect(`/qr${query}`);
+  app.get('/qr', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(publicDir, 'qr.html'));
   });
 
-  app.get("/health", (req, res) => {
-    res.status(200).json({ ok: true, connected: isConnected });
-  });
-
-  app.get("/qr", checkToken, (req, res) => {
-    res.sendFile(htmlFile);
-  });
-
-  app.get("/api/qr", checkToken, (req, res) => {
+  app.get('/api/status', requireToken, (_req, res) => {
+    res.set('Cache-Control', 'no-store');
     res.json({
-      connected: isConnected,
-      qr: isConnected ? null : latestQr,
-      pairingCode: isConnected ? null : pairingCode,
-      phone: isConnected ? null : pairedPhone,
+      ok: true,
+      ...bot.getPublicStatus(),
+      ai: aiStatus(),
+      stickers: stickerStats(),
+      botName: config.botName,
+      defaultPhoneConfigured: !!config.pairPhone,
     });
   });
 
-  app.post("/api/pair-code", checkToken, async (req, res) => {
-    if (typeof onRequestPairingCode !== "function") {
-      return res
-        .status(501)
-        .json({ error: "Vinculación por código no disponible." });
-    }
-
-    const rawPhone = String(req.body?.phone || "").trim();
-    const cleanPhone = rawPhone.replace(/\D/g, "");
-
-    pairingCode = null;
-    pairedPhone = null;
-
+  const pairHandler = async (req, res) => {
     try {
-      const code = await Promise.race([
-        onRequestPairingCode(cleanPhone),
-        new Promise((_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new Error(
-                  "WhatsApp tardó demasiado en responder. Revisa los logs en Render e inténtalo de nuevo."
-                )
-              ),
-            20000
-          )
-        ),
-      ]);
-
-      return res.json({
+      const phone = req.body?.phone || req.query.phone || config.pairPhone;
+      const result = await bot.requestPairing(phone);
+      res.set('Cache-Control', 'no-store');
+      res.json({
         ok: true,
-        pairingCode: code,
-        phone: cleanPhone,
+        code: result.code,
+        phone: result.phone,
+        ageSec: result.generatedAt ? Math.round((Date.now() - result.generatedAt) / 1000) : 0,
       });
     } catch (err) {
-      console.error("Error en /api/pair-code:", err);
-      return res.status(400).json({
-        error: err?.message || "No se pudo generar el código de 8 caracteres.",
-      });
+      sendError(res, err);
+    }
+  };
+  app.get('/api/pair-code', requireToken, pairHandler);
+  app.post('/api/pair-code', requireToken, pairHandler);
+
+  app.post('/api/restart', requireToken, async (_req, res) => {
+    try {
+      await bot.restart();
+      res.json({ ok: true, message: 'Conexión reiniciada.' });
+    } catch (err) {
+      sendError(res, err);
     }
   });
 
-  app.listen(port, "0.0.0.0", () => {
-    console.log(`Servidor QR activo en puerto ${port} (ruta /qr)`);
+  app.post('/api/reset-session', requireToken, async (_req, res) => {
+    try {
+      const { deleted } = await bot.resetSession();
+      res.json({ ok: true, message: 'Sesión eliminada de Neon. Genera un QR o un código nuevo.', deleted });
+    } catch (err) {
+      sendError(res, err);
+    }
   });
 
-  return {
-    setQr(qr) {
-      latestQr = qr;
-      isConnected = false;
-    },
-    setPairingCode(code, phone = "") {
-      pairingCode = code;
-      pairedPhone = String(phone || "").replace(/\D/g, "");
-      isConnected = false;
-    },
-    setConnected() {
-      latestQr = null;
-      pairingCode = null;
-      pairedPhone = null;
-      isConnected = true;
-    },
-  };
-}
+  app.use((_req, res) => res.status(404).json({ ok: false, error: 'No encontrado' }));
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, _req, res, _next) => sendError(res, err));
 
-module.exports = { createQrApi };
+  return app;
+}
